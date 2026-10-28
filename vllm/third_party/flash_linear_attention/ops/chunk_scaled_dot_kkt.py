@@ -7,6 +7,7 @@
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 # ruff: noqa: E501
+# Modified by Morrowmake for CMP 170HX support; see repository history.
 
 import torch
 
@@ -14,6 +15,7 @@ from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
 from .op import exp
+from vllm_sm80.fla.pinned_autotune import pinned_autotune
 from .utils import FLA_CHUNK_SIZE, is_cdna3
 
 _KKT_STOCK = [
@@ -41,7 +43,7 @@ _KKT_CONFIGS = (
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
     }
 )
-@triton.autotune(
+@pinned_autotune(
     configs=_KKT_CONFIGS,
     key=["H", "K", "BT", "IS_VARLEN"],
 )

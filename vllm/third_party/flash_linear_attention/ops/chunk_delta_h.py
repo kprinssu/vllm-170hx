@@ -7,6 +7,7 @@
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 # ruff: noqa: E501
+# Modified by Morrowmake for CMP 170HX support; see repository history.
 
 import torch
 
@@ -16,6 +17,7 @@ from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, exp2
+from vllm_sm80.fla.pinned_autotune import pinned_autotune
 from .utils import FLA_CHUNK_SIZE, use_cdna3_launchers, use_cuda_graph
 
 NUM_WARPS = [2, 4, 8, 16]
@@ -55,7 +57,7 @@ def _prune_configs(configs, named_args, **kwargs):
         "STORE_CHECKPOINT": lambda args: args["checkpoint_offsets"] is not None,
     }
 )
-@triton.autotune(
+@pinned_autotune(
     configs=[
         triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4]

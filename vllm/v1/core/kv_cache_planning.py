@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Modified by Morrowmake for CMP 170HX support; see repository history.
 """KV cache planning: grouping, sizing, and memory-fit logic."""
 
 import math
@@ -876,7 +875,6 @@ def _get_packed_kv_cache_groups(
                 )
             )
 
-    groups = fit_packed_kv_cache_groups(vllm_config, kv_cache_spec, groups)
     return groups
 
 

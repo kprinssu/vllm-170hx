@@ -47,6 +47,8 @@ from .ops.hc import (
     hc_combine_norm,
     hc_down_silu_sm100,
     hc_down_silu_sm100_supported,
+    hc_down_silu_triton,
+    hc_down_silu_triton_supported,
     hc_gate_mix,
     hc_silu,
     hc_up_gate_mix_small_m_supported,
@@ -122,14 +124,19 @@ class GatedResidual(nn.Module):
             self._use_hc_down_silu = (
                 weight.shape[1] % 8 == 0
                 and weight.dtype == torch.bfloat16
-                and current_platform.has_device_capability(90)
+                and current_platform.has_device_capability(80)
             )
             self._use_hc_down_silu_sm100 = (
                 not envs.VLLM_BATCH_INVARIANT
                 and hc_down_silu_sm100_supported(weight, self.hc_lowrank, self.hc_count)
             )
+            self._use_hc_down_silu_triton = (
+                not envs.VLLM_BATCH_INVARIANT
+                and hc_down_silu_triton_supported(weight, self.hc_lowrank, self.hc_count)
+            )
         else:
             self._use_hc_down_silu_sm100 = False
+            self._use_hc_down_silu_triton = False
             self.input_mix_weight_down = ReplicatedLinear(
                 self.hyper_hidden_size,
                 self.hc_lowrank,
@@ -165,15 +172,17 @@ class GatedResidual(nn.Module):
         if self._use_hc_up_gate_mix_small_m and (
             current_platform.is_device_capability_family(100)
             or current_platform.is_device_capability(90)
+            or current_platform.is_device_capability(80)
         ):
             # CuTe DSL is imported only where the kernel can run.
             from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
 
+            max_warmup_m = 16 if current_platform.is_device_capability(80) else 32
             # Covers M <= 32, the largest threshold in _up_gate_mix.
             hc_up_gate_mix_small_m.register_warmup(
                 self.hidden_size,
                 self.hc_lowrank,
-                32,
+                max_warmup_m,
                 w_up.dtype,
                 # Processed-weight loading builds the model on meta.
                 torch.accelerator.current_device_index(),
@@ -187,14 +196,32 @@ class GatedResidual(nn.Module):
             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
 
         num_tokens = xn.shape[0]
-        use_sm100 = self._use_hc_down_silu_sm100 and isinstance(
+        is_plain = isinstance(
             self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
         )
+        use_sm100 = self._use_hc_down_silu_sm100 and is_plain
         if use_sm100 and num_tokens >= self._sm100_down_min_m:
             return hc_down_silu_sm100(
                 xn, self.input_mix_weight_down_block_inject.weight
             )
-        cutedsl_max_m = self._sm100_down_min_m - 1 if use_sm100 else MAX_FUSED_M
+        sm80 = current_platform.is_device_capability(80)
+        if (
+            sm80
+            and self._use_hc_down_silu_triton
+            and is_plain
+            and not envs.VLLM_BATCH_INVARIANT
+            and 5 <= num_tokens <= 128
+        ):
+            return hc_down_silu_triton(
+                xn,
+                self.input_mix_weight_down_block_inject.weight,
+                self.hc_lowrank,
+                self.hc_count,
+            )
+        if sm80:
+            cutedsl_max_m = 4
+        else:
+            cutedsl_max_m = self._sm100_down_min_m - 1 if use_sm100 else MAX_FUSED_M
         if (
             self._use_hc_down_silu
             and not envs.VLLM_BATCH_INVARIANT
@@ -219,6 +246,7 @@ class GatedResidual(nn.Module):
         lora = not isinstance(self.input_mix_weight_up, ReplicatedLinear)
         sm100 = current_platform.is_device_capability_family(100)
         sm90 = current_platform.is_device_capability(90)
+        sm80 = current_platform.is_device_capability(80)
 
         if not lora and sm100 and self._use_hc_up_gate_mix_tcgen05:
             if num_tokens <= 32:
@@ -234,6 +262,14 @@ class GatedResidual(nn.Module):
                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)
             # #66791 built the Triton kernel for long prefill.
             if self._use_hc_up_gate_mix_triton and num_tokens >= 512:
+                return hc_up_gate_mix_triton(lowrank, xn, w_up)
+
+        if not lora and sm80:
+            if self._use_hc_up_gate_mix_small_m and num_tokens <= 16:
+                from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
+
+                return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+            if self._use_hc_up_gate_mix_triton and num_tokens > 16:
                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
 
         gate = self.input_mix_weight_up(lowrank)  # [M, D]

@@ -199,13 +199,18 @@ class Sm80SchedulerMixin:
         spec_decoding_stats,
         num_draft_tokens: int,
         num_accepted_tokens: int,
-        num_invalid_spec_tokens: dict[str, int] | None,
-        request_id: str,
+        num_verified_tokens: int,
+        num_invalid_spec_tokens: dict[str, int] | None = None,
+        request_id: str | None = None,
     ):
         """Upstream's, after feeding the adaptive-k acceptance counts (called
-        once per request whose drafts were verified this step)."""
+        once per request whose drafts were verified this step).
+
+        Upstream 937ab3837 calls this with num_verified_tokens and without the
+        request id or the grammar-invalid counts, so the per-request adaptive-k
+        observation only runs when a caller passes request_id."""
         adaptive_k = self.adaptive_k
-        if adaptive_k is not None:
+        if adaptive_k is not None and request_id is not None:
             # Grammar-invalidated drafts were never really proposed, so they
             # must not count against the acceptance counts.
             num_invalid = (
@@ -221,10 +226,9 @@ class Sm80SchedulerMixin:
             adaptive_k.observe(request_id, num_drafts, num_accepted_tokens)
         return super().make_spec_decoding_stats(  # type: ignore[misc]
             spec_decoding_stats,
-            num_draft_tokens,
-            num_accepted_tokens,
-            num_invalid_spec_tokens,
-            request_id,
+            num_draft_tokens=num_draft_tokens,
+            num_accepted_tokens=num_accepted_tokens,
+            num_verified_tokens=num_verified_tokens,
         )
 
     def _free_request(self, request: Request, *args: Any, **kwargs: Any):

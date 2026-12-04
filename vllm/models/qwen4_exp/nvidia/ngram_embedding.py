@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by Morrowmake for CMP 170HX support; see repository history.
 """Qwen4Exp n-gram embeddings with device, host, disk and peer storage."""
 
 import mmap
@@ -447,6 +448,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             if engram_config is not None and engram_config.cpu_offload
             else Qwen4ExpPLEDeviceEmbedding
         )
+        embedding_cls = getattr(quant_config, "ple_embedding_cls", embedding_cls)
         if (
             issubclass(embedding_cls, Qwen4ExpPLEPinnedHostEmbedding)
             and not is_uva_available()

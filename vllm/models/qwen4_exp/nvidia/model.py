@@ -545,6 +545,46 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
 class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [t2w-dflash-taps]
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
 
+    # Aux hidden states over pipeline parallelism. Unlike the llama-style
+    # mixin default (a tap is the output of layer L, taken by the stage that
+    # ran L), the Qwen4Exp tap for layer L is that layer's block input, taken
+    # inside L. So the stage holding L takes it, including L == start_layer:
+    # earlier stages own the taps below start_layer, and this stage sends its
+    # own taps on in IntermediateTensors (pack_local_aux_hidden_states).
+    supports_aux_hidden_states_over_pp = True
+
+    def _cache_aux_pp_layout(self) -> None:
+        from bisect import bisect_left
+
+        from vllm.distributed.parallel_state import model_parallel_is_initialized
+
+        if not model_parallel_is_initialized():
+            return
+        pp = get_pp_group()
+        if pp.world_size < 2 or pp.is_first_rank:
+            return
+        self._aux_slot_base_cached = bisect_left(
+            self.aux_hidden_state_layers, self.start_layer
+        )
+
+    def aux_hidden_state_slot_keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        from bisect import bisect_left
+
+        pp = get_pp_group()
+        if pp.world_size < 2:
+            return (), ()
+        base = self._aux_slot_base_cached
+        end = (
+            base
+            if pp.is_last_rank
+            else bisect_left(self.aux_hidden_state_layers, self.end_layer)
+        )
+        key = self.AUX_HIDDEN_STATE_KEY
+        return (
+            tuple(f"{key}{i}" for i in range(base)),
+            tuple(f"{key}{i}" for i in range(base, end)),
+        )
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
@@ -781,7 +821,12 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [t2w-dflash-taps]
                 hidden_states = last_layer.mlp_hyper_connection.combine(
                     hidden_states, block_output, injection
                 )
-            return IntermediateTensors({"hidden_states": hidden_states})
+            return IntermediateTensors(
+                {
+                    "hidden_states": hidden_states,
+                    **self.pack_local_aux_hidden_states(aux_hidden_states),
+                }
+            )
 
         # The final mixer consumes the last pending combine and returns both
         # the sampled single stream and the materialized multi-stream state.

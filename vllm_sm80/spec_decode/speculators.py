@@ -19,7 +19,7 @@ import torch
 from vllm.config import VllmConfig
 try:
     from vllm.config.speculative import XPRESS_ARCHITECTURES
-except ImportError:  # removed upstream by f247de72b (port of 2026-12-04)
+except ImportError:  # removed upstream by 937ab3837 (port of 2026-12-04)
     XPRESS_ARCHITECTURES = frozenset()
 
 _DFLASH2_ARCHITECTURES = frozenset({"DFlash2DraftModel", "DFlash2BeamDraftModel"})

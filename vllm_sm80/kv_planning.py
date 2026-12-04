@@ -33,7 +33,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-# Upstream f247de72b (the vllm/vllm-openai:qwen4 image) redesigned KV-cache
+# Upstream 937ab3837 (the vllm/vllm-openai:qwen4 image) redesigned KV-cache
 # planning and dropped these classes; the packed-group refit and concurrency
 # rules below are not wired into that upstream (port of 2026-12-04), so the
 # names only need to exist for this module to import.
@@ -466,7 +466,7 @@ def _fit_state_groups(
 def inflight_state_blocks_for(block_size: int, vllm_config: VllmConfig) -> int:
     """:func:`inflight_state_blocks` for upstream's MambaManager, which sizes
     align-mode (prefix-caching) state blocks from the group block size rather
-    than from a MambaSpec (ported 2026-12-04 to upstream f247de72b)."""
+    than from a MambaSpec (ported 2026-12-04 to upstream 937ab3837)."""
     if not envs.VLLM_KV_MAMBA_INFLIGHT_STATES or block_size <= 0:
         return 0
     in_flight_ends = min(

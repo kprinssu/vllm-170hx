@@ -51,7 +51,7 @@ MODEL_OVERRIDES = {
     ),
     # Qwen4-35B-A3B (qwen4_moe): upstream maps this architecture name to the
     # same Qwen4Exp vision wrapper, so it takes the same fork class
-    # (added 2026-12-04 when porting to upstream f247de72b).
+    # (added 2026-12-04 when porting to upstream 937ab3837).
     "Qwen4MoeForConditionalGeneration": (
         "vllm_sm80.models.qwen4_exp.sm80_model:Qwen4ExpForConditionalGeneration"
     ),

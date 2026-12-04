@@ -27,15 +27,40 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
 )
+
+# Upstream f247de72b (the vllm/vllm-openai:qwen4 image) redesigned KV-cache
+# planning and dropped these classes; the packed-group refit and concurrency
+# rules below are not wired into that upstream (port of 2026-12-04), so the
+# names only need to exist for this module to import.
+try:
+    from vllm.v1.kv_cache_interface import (
+        CircularBufferSpec,
+        KVCacheGroupSpec,
+        SlidingWindowSpec,
+        UniformTypeKVCacheSpecs,
+    )
+except ImportError:  # pragma: no cover - depends on the upstream vLLM
+
+    class _Absent:
+        """Placeholder for a spec class this upstream does not have; no
+        instance ever exists, so isinstance() checks against it are False."""
+
+    class CircularBufferSpec(_Absent):
+        pass
+
+    class KVCacheGroupSpec(_Absent):
+        pass
+
+    class SlidingWindowSpec(_Absent):
+        pass
+
+    class UniformTypeKVCacheSpecs(_Absent):
+        pass
 
 logger = init_logger(__name__)
 

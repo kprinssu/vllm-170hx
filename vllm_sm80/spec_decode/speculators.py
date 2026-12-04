@@ -17,7 +17,10 @@ Everything else is vLLM's own speculator.
 import torch
 
 from vllm.config import VllmConfig
-from vllm.config.speculative import XPRESS_ARCHITECTURES
+try:
+    from vllm.config.speculative import XPRESS_ARCHITECTURES
+except ImportError:  # removed upstream by f247de72b (port of 2026-12-04)
+    XPRESS_ARCHITECTURES = frozenset()
 
 _DFLASH2_ARCHITECTURES = frozenset({"DFlash2DraftModel", "DFlash2BeamDraftModel"})
 

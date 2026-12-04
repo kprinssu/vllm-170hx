@@ -56,6 +56,19 @@ def pp_handler(runner: GPUModelRunner) -> Any:
     from vllm.distributed import get_pp_group
     from vllm_sm80.worker.pp_draft_tail import DraftTailController
     from vllm_sm80.worker.pp_handler import Sm80PPHandler
+    from vllm import envs
+
+    # Upstream 937ab3837 moved the draft broadcast into per-kind Broadcast
+    # helpers, so neither the draft-tail root nor the split draft event has a
+    # call site on this base (not ported yet). Refuse them instead of running a
+    # stage with drafts that never arrive.
+    for name in ("VLLM_PP_SPLIT_DRAFT_EVENT",):
+        if getattr(envs, name, False):
+            raise ValueError(f"{name} is not ported to upstream 937ab3837 yet")
+    if getattr(envs, "VLLM_PP_DRAFT_TAIL_STAGE", -1) >= 0:
+        raise ValueError(
+            "VLLM_PP_DRAFT_TAIL_STAGE is not ported to upstream 937ab3837 yet"
+        )
 
     draft_tail = None
     if runner.speculative_config is not None:

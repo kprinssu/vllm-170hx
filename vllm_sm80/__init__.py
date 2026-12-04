@@ -44,14 +44,25 @@ upstream files that use a module here import that module directly, and
 # 2026-12-04) no longer exports the host helper ``triton.next_power_of_2``,
 # which the fork's kernel launchers call. Restore it from vLLM's math utils.
 def _triton_compat() -> None:
+    from vllm.utils.math_utils import next_power_of_2
+
+    modules = []
     try:
         import triton
-    except ImportError:
-        return
-    if not hasattr(triton, "next_power_of_2"):
-        from vllm.utils.math_utils import next_power_of_2
 
-        triton.next_power_of_2 = next_power_of_2
+        modules.append(triton)
+    except ImportError:
+        pass
+    try:
+        # A TritonPlaceholder when Triton is unusable (e.g. no GPU at build time).
+        from vllm.triton_utils import triton as vllm_triton
+
+        modules.append(vllm_triton)
+    except ImportError:
+        pass
+    for mod in modules:
+        if not hasattr(mod, "next_power_of_2"):
+            mod.next_power_of_2 = next_power_of_2
 
 
 _triton_compat()

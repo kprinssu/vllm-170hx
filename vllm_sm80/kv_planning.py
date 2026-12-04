@@ -438,6 +438,19 @@ def _fit_state_groups(
 # --------------------------------------------------------------------------
 
 
+def inflight_state_blocks_for(block_size: int, vllm_config: VllmConfig) -> int:
+    """:func:`inflight_state_blocks` for upstream's MambaManager, which sizes
+    align-mode (prefix-caching) state blocks from the group block size rather
+    than from a MambaSpec (ported 2026-12-04 to upstream f247de72b)."""
+    if not envs.VLLM_KV_MAMBA_INFLIGHT_STATES or block_size <= 0:
+        return 0
+    in_flight_ends = min(
+        vllm_config.max_concurrent_batches,
+        cdiv(vllm_config.max_in_flight_tokens, block_size),
+    )
+    return max(0, in_flight_ends - 1)
+
+
 def inflight_state_blocks(spec: MambaSpec, vllm_config: VllmConfig) -> int:
     """Align-mode state blocks a Mamba spec holds only while prefill chunks
     are in flight.

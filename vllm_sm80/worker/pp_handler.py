@@ -86,7 +86,7 @@ class Sm80PPHandler(PPHandler):
 
     # ---- non-last stages ---------------------------------------------------
 
-    def receive(self, input_batch: InputBatch) -> bool:
+    def receive(self, input_batch: InputBatch, recv_drafts: bool) -> bool:
         """vLLM's receive; with the moved draft tail this step's drafts are
         rooted at the tail stage (which also computes them), and with the split
         draft event the slot's ``event`` covers only the sampled tokens and
@@ -98,7 +98,7 @@ class Sm80PPHandler(PPHandler):
         self.early_event = None
         before = self.queue[-1]
         try:
-            all_decode_next = super().receive(input_batch)
+            all_decode_next = super().receive(input_batch, recv_drafts)
         finally:
             self.draft_tail_step = None
         slot = self.queue[-1]
@@ -139,14 +139,14 @@ class Sm80PPHandler(PPHandler):
     # ---- last stage ----------------------------------------------------------
 
     def broadcast_drafts(
-        self, draft_tokens: torch.Tensor, input_batch: InputBatch
+        self, draft_tokens: torch.Tensor, input_batch: InputBatch | None = None
     ) -> None:
         payload, self.tail_payload = self.tail_payload, None
         if payload is not None:
             # This step's tail runs on the tail stage.
             self.send_draft_tail(payload, input_batch)
             return
-        super().broadcast_drafts(draft_tokens, input_batch)
+        super().broadcast_drafts(draft_tokens)
 
     def send_draft_tail(
         self,

@@ -5,6 +5,7 @@
 from collections.abc import Iterable
 from itertools import islice
 
+import os
 import torch
 from torch import nn
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
@@ -16,6 +17,7 @@ from vllm.distributed import get_pp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -44,6 +46,10 @@ from vllm.model_executor.models.interfaces import (
     SupportsPP,
     SupportsReplaySSM,
     _require_is_multimodal,
+)
+from vllm.model_executor.models.interfaces import (  # [t2w-dflash-taps]
+    EagleModelMixin,
+    SupportsEagle3,
 )
 from vllm.model_executor.models.qwen3_5 import (
     Qwen3_5ForConditionalGeneration,
@@ -80,6 +86,7 @@ from vllm.models.common.ops.sequence_parallel import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.utils.torch_utils import aux_stream, current_stream
@@ -206,6 +213,22 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             self.experts.moe_config.skip_final_all_reduce = False
         config = vllm_config.model_config.hf_text_config
         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
+        self._sm80_fused_shared_gateup = (
+            self.defer_shared_add
+            and self.shared_expert is not None
+            and current_platform.get_device_capability() == (8, 0)
+            and isinstance(
+                self.shared_expert.gate_up_proj.quant_method,
+                UnquantizedLinearMethod,
+            )
+            and isinstance(
+                self.shared_expert.down_proj.quant_method,
+                UnquantizedLinearMethod,
+            )
+            and self.shared_expert.gate_up_proj.bias is None
+            and tuple(self.shared_expert.gate_up_proj.weight.shape) == (1024, 2048)
+            and self.shared_expert.gate_up_proj.weight.dtype == torch.bfloat16
+        )
 
     def _run_shared_expert_outside_moe(self, vllm_config: VllmConfig) -> bool:
         # TP1 only: at larger TP the MoE runner all-reduces the routed and
@@ -228,8 +251,13 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         mlp = self.shared_expert
         assert mlp is not None and mlp.expert_gate is not None
-        gate_up, _ = mlp.gate_up_proj(x)
-        out = maybe_fused_act_quant(mlp.act_fn, gate_up, mlp.down_proj)
+        if self._sm80_fused_shared_gateup and not envs.VLLM_BATCH_INVARIANT:
+            out = torch.ops.vllm.qwen4_exp_sm80_shared_gateup_silu(
+                x, mlp.gate_up_proj.weight
+            )
+        else:
+            gate_up, _ = mlp.gate_up_proj(x)
+            out = maybe_fused_act_quant(mlp.act_fn, gate_up, mlp.down_proj)
         out, _ = mlp.down_proj(out)
         gate, _ = mlp.expert_gate(x)
         return out, gate
@@ -264,6 +292,24 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
 def get_qsa_topk_buffer_width(config: Qwen4ExpTextConfig) -> int:
     """Compressed blocks selected per query row."""
     return config.indexer_budget // config.indexer_compress_ratio
+
+
+# [t2w-dflash-taps] DFlash/EAGLE3 aux hidden-state tap
+_T2W_TAP_MODE = os.environ.get("QWEN4_DFLASH_TAP", "mix")
+
+
+def _t2w_aux_tap(
+    block_input: torch.Tensor, hyper_hidden: torch.Tensor, hc_count: int
+) -> torch.Tensor:
+    if _T2W_TAP_MODE == "streams_mean":
+        return (
+            hyper_hidden.unflatten(-1, (hc_count, -1))
+            .float()
+            .mean(dim=-2)
+            .to(block_input.dtype)
+        )
+    # clone: block_input can live in a fused-kernel workspace reused later.
+    return block_input.clone()
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
@@ -375,6 +421,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
+        aux_out: list[torch.Tensor] | None = None,  # [t2w-dflash-taps]
     ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
         if prev_block_output is None:
             assert prev_injection is None
@@ -408,6 +455,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if self.use_hc_sequence_parallel:
             # Positions retain the full token axis for both text and MRoPE inputs.
             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+        if aux_out is not None:  # [t2w-dflash-taps]
+            aux_out.append(
+                _t2w_aux_tap(block_input, hidden_states, self.config.hc_count)
+            )
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
         elif self.layer_type in _QSA_LAYER_TYPES:
@@ -491,7 +542,7 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
-class Qwen4ExpModel(nn.Module):
+class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [t2w-dflash-taps]
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -671,6 +722,7 @@ class Qwen4ExpModel(nn.Module):
                 query_start_loc,
                 ngram_context,
             )
+        aux_hidden_states: list[torch.Tensor] = []  # [t2w-dflash-taps]
         for layer_idx, layer in islice(
             enumerate(self.layers), self.start_layer, self.end_layer
         ):
@@ -690,6 +742,11 @@ class Qwen4ExpModel(nn.Module):
                 input_ids=input_ids,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
+                aux_out=(  # [t2w-dflash-taps]
+                    aux_hidden_states
+                    if layer_idx in self.aux_hidden_state_layers
+                    else None
+                ),
             )
             if deepstack_input_embeds is not None and layer_idx < len(
                 deepstack_input_embeds
@@ -757,6 +814,8 @@ class Qwen4ExpModel(nn.Module):
             # this tensor is needed by the final mixer regardless).
             num_tokens = multi_hidden.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        if aux_hidden_states:  # [t2w-dflash-taps]
+            return sample_hidden_states, aux_hidden_states
         return sample_hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -813,6 +872,7 @@ class Qwen4ExpForCausalLM(
     Qwen4ExpMixtureOfExperts,
     IsHybrid,
     SupportsReplaySSM,
+    SupportsEagle3,  # [t2w-dflash-taps]
 ):
     # The QSA indexer is not listed: quant configs read this mapping before the
     # model is built, and `Qwen4ExpQSAAttention` fuses `indexer.index_qk_proj`

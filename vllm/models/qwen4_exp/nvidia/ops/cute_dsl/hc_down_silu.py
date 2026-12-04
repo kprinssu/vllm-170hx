@@ -53,6 +53,8 @@ class HcDownSiluGemm:
         self._warmup_registered = False
 
     def dispatch(self, m: int) -> CompileKey:
+        if not current_platform.has_device_capability(90):
+            return ("fma", m, self.k, 128)
         if m <= 4 or self.k < 2048:
             return ("fma", m, self.k, 128)
         return ("mma", *_SM100F_TUNED_SPLITK[m])
@@ -89,9 +91,11 @@ class HcDownSiluGemm:
             gemm = HcDownSiluFma(
                 k=K,
                 threadblock_size=threadblock_size,
-                prefetch_pdl_weights=self._prefetch_pdl_weights,
+                prefetch_pdl_weights=self._prefetch_pdl_weights
+                and current_platform.is_arch_support_pdl(),
                 rank=self.rank,
                 hc=self.hc,
+                use_pdl=current_platform.is_arch_support_pdl(),
             )
             extra_args = (M, K, 1)  # runtime N placeholder
             options = "--enable-tvm-ffi --ptxas-options -maxrregcount=64"
@@ -192,7 +196,12 @@ def hc_down_silu(
         LoRA activations [M, rank] and injection logits [M, hc].
 
     """
-    kernel = _get_kernel(rank, hc, weight.shape[1], x.shape[0] == 1)
+    kernel = _get_kernel(
+        rank,
+        hc,
+        weight.shape[1],
+        x.shape[0] == 1 and current_platform.is_arch_support_pdl(),
+    )
     output = kernel(x, weight)
     return output[:, :rank], output[:, rank : rank + hc]
 
@@ -210,12 +219,16 @@ def request_hc_down_silu_warmup(
         k: Input feature size.
 
     """
-    if not current_platform.has_device_capability(90) or k % 8 != 0:
+    if not current_platform.has_device_capability(80) or k % 8 != 0:
         return
-    m_set = {int(m) for m in m_values if 1 <= m <= MAX_FUSED_M}
-    # M=1 dispatches to the weight-prefetching PDL variant.
-    _get_kernel(rank, hc, k, True).request_warmup(m_set & {1})
-    _get_kernel(rank, hc, k).request_warmup(m_set - {1})
+    max_m = 4 if not current_platform.has_device_capability(90) else MAX_FUSED_M
+    m_set = {int(m) for m in m_values if 1 <= m <= max_m}
+    if current_platform.is_arch_support_pdl():
+        # M=1 dispatches to the weight-prefetching PDL variant.
+        _get_kernel(rank, hc, k, True).request_warmup(m_set & {1})
+        _get_kernel(rank, hc, k).request_warmup(m_set - {1})
+    else:
+        _get_kernel(rank, hc, k, False).request_warmup(m_set)
 
 
 __all__ = [

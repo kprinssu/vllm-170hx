@@ -16,6 +16,7 @@ from vllm.distributed import get_pp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -83,6 +84,7 @@ from vllm.models.common.ops.sequence_parallel import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.utils.torch_utils import aux_stream, current_stream
@@ -208,6 +210,22 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             self.experts.moe_config.skip_final_all_reduce = False
         config = vllm_config.model_config.hf_text_config
         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
+        self._sm80_fused_shared_gateup = (
+            self.defer_shared_add
+            and self.shared_expert is not None
+            and current_platform.get_device_capability() == (8, 0)
+            and isinstance(
+                self.shared_expert.gate_up_proj.quant_method,
+                UnquantizedLinearMethod,
+            )
+            and isinstance(
+                self.shared_expert.down_proj.quant_method,
+                UnquantizedLinearMethod,
+            )
+            and self.shared_expert.gate_up_proj.bias is None
+            and tuple(self.shared_expert.gate_up_proj.weight.shape) == (1024, 2048)
+            and self.shared_expert.gate_up_proj.weight.dtype == torch.bfloat16
+        )
 
     def _run_shared_expert_outside_moe(self, vllm_config: VllmConfig) -> bool:
         # TP1 only: at larger TP the MoE runner all-reduces the routed and
@@ -230,8 +248,13 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         mlp = self.shared_expert
         assert mlp is not None and mlp.expert_gate is not None
-        gate_up, _ = mlp.gate_up_proj(x)
-        out = maybe_fused_act_quant(mlp.act_fn, gate_up, mlp.down_proj)
+        if self._sm80_fused_shared_gateup and not envs.VLLM_BATCH_INVARIANT:
+            out = torch.ops.vllm.qwen4_exp_sm80_shared_gateup_silu(
+                x, mlp.gate_up_proj.weight
+            )
+        else:
+            gate_up, _ = mlp.gate_up_proj(x)
+            out = maybe_fused_act_quant(mlp.act_fn, gate_up, mlp.down_proj)
         out, _ = mlp.down_proj(out)
         gate, _ = mlp.expert_gate(x)
         return out, gate

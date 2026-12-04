@@ -106,7 +106,7 @@ def draft_tail_gate(vllm_config: VllmConfig, requested: int) -> DraftTailGate:
         return off("not supported with data parallelism")
     if getattr(pc, "prefill_context_parallel_size", 1) != 1:
         return off("not supported with prefill context parallelism")
-    if not vllm_config.use_v2_model_runner:
+    if not getattr(vllm_config, "use_v2_model_runner", True):
         return off("needs the V2 model runner")
     spec = vllm_config.speculative_config
     if spec is None or spec.method != "dflash":

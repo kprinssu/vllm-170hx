@@ -57,7 +57,7 @@ def _pp_hop(worker: Any) -> Any:
     if pp.world_size <= 1:
         return None
     reason = None
-    if not worker.use_v2_model_runner:
+    if not getattr(worker, "use_v2_model_runner", True):
         reason = "needs the V2 model runner"
     elif get_tp_group().world_size > 1:
         reason = "TP > 1 (the default hop slices tensors across TP ranks)"

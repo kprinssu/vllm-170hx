@@ -156,7 +156,7 @@ class GraphMemWorker(Worker):
         return super().init_device()
 
     def _make_model_runner(self) -> GPUModelRunner:
-        if self.use_v2_model_runner and not self.vllm_config.is_mm_encoder_only:
+        if getattr(self, "use_v2_model_runner", True) and not self.vllm_config.is_mm_encoder_only:
             return runner_cls()(self.vllm_config, self.device)  # type: ignore[return-value]
         if getattr(envs, target_argmax.SWITCH) or hot_swap.listed("shard_argmax"):
             raise ValueError(
@@ -174,6 +174,6 @@ class GraphMemWorker(Worker):
         result = super()._compile_or_warm_up_model()
         # VLLM_PP_DRAFT_TAIL_STAGE: every stage, once, after graph capture.
         draft_tail = getattr(self.model_runner, "draft_tail", None)
-        if self.use_v2_model_runner and draft_tail is not None:
+        if getattr(self, "use_v2_model_runner", True) and draft_tail is not None:
             draft_tail.finalize()
         return result

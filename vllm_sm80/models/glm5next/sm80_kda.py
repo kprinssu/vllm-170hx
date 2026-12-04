@@ -61,7 +61,7 @@ class Glm5NextGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         # adds only batch-level fields, so it takes the same choice as the GDN
         # builder; RecoverSSM below turns reuse off again.
         self.supports_update_block_table = (
-            vllm_config.use_v2_model_runner and device.type == "cuda"
+            getattr(vllm_config, "use_v2_model_runner", True) and device.type == "cuda"
         )
         if self.supports_update_block_table:
             # Opts into MRV2's CUDA-only aligned-index precompute.

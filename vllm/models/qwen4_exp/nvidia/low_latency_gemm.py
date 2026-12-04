@@ -22,7 +22,437 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
+
+
+# SM80 (CMP 170HX / A100) CuTe-DSL CuteSkinnyGemm plans selected by CUDA-graph
+# (hot + L2-flushed) autotuning across Qwen4-35B-A3B and DFlash2 BF16 shapes.
+QWEN4_EXP_SM80_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
+    # GDN fused QKVZ projection (1.26x-1.41x over cuBLAS for M=1..4).
+    (12288, 2048): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=1, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 2, k_unroll=1, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 4, k_unroll=4, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 4, k_unroll=4, vector_width=4, static_k=2048),
+    },
+    # QSA fused QKV/gate + indexer Q/K projection (1.36x-1.56x for M=1..4).
+    (9856, 2048): {
+        1: SkinnyGemmConfig(1, 32, 2, k_unroll=4, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=1, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 1, k_unroll=4, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 64, 2, k_unroll=4, vector_width=4, static_k=2048),
+    },
+    # PLE fused KV projection (1.36x-1.54x for M=1..4).
+    (10240, 2048): {
+        1: SkinnyGemmConfig(1, 32, 2, k_unroll=4, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 1, k_unroll=1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 2, k_unroll=4, vector_width=4, static_k=2048),
+    },
+    # GDN and QSA output projections (1.37x-1.47x for M=1..4).
+    (2048, 4096): {
+        1: SkinnyGemmConfig(1, 32, 4, k_unroll=2, vector_width=4, static_k=4096),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=4, vector_width=4, static_k=4096),
+        3: SkinnyGemmConfig(3, 32, 2, k_unroll=2, vector_width=8, static_k=4096),
+        4: SkinnyGemmConfig(4, 32, 2, k_unroll=2, vector_width=8, static_k=4096),
+    },
+    # Shared-expert fused gate/up projection (1.44x-1.68x for M=1..4).
+    (1024, 2048): {
+        1: SkinnyGemmConfig(1, 64, 2, k_unroll=2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=4, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 2, k_unroll=2, vector_width=8, static_k=2048),
+        4: SkinnyGemmConfig(4, 64, 2, k_unroll=2, vector_width=4, static_k=2048),
+    },
+    # Shared-expert down projection (1.20x-1.70x up to M=16).
+    (2048, 512): {
+        1: SkinnyGemmConfig(1, 32, 2, k_unroll=2, vector_width=8, static_k=512),
+        2: SkinnyGemmConfig(2, 32, 2, k_unroll=4, vector_width=4, static_k=512),
+        3: SkinnyGemmConfig(3, 32, 2, k_unroll=4, vector_width=4, static_k=512),
+        4: SkinnyGemmConfig(4, 32, 2, k_unroll=1, vector_width=8, static_k=512),
+        6: SkinnyGemmConfig(6, 32, 1, k_unroll=1, vector_width=4, static_k=512),
+        8: SkinnyGemmConfig(8, 32, 4, k_unroll=1, vector_width=4, static_k=512),
+        9: SkinnyGemmConfig(9, 32, 2, k_unroll=1, vector_width=8, static_k=512),
+        12: SkinnyGemmConfig(12, 32, 2, k_unroll=1, vector_width=8, static_k=512),
+        16: SkinnyGemmConfig(16, 32, 2, k_unroll=1, vector_width=8, static_k=512),
+    },
+    # MoE router gate (1.05x-2.09x up to M=16).
+    (256, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=4, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, vector_width=8, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, k_unroll=1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=1, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
+        9: SkinnyGemmConfig(9, 128, 1, k_unroll=4, vector_width=8, static_k=2048),
+        12: SkinnyGemmConfig(12, 128, 1, k_unroll=4, vector_width=8, static_k=2048),
+        16: SkinnyGemmConfig(16, 128, 2, k_unroll=4, vector_width=8, static_k=2048),
+    },
+    # GDN fused B/A projection (1.41x-2.89x up to M=16).
+    (64, 2048): {
+        1: SkinnyGemmConfig(1, 256, 2, k_unroll=4, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 2, k_unroll=4, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, k_unroll=2, vector_width=8, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 2, k_unroll=4, vector_width=8, static_k=2048),
+        6: SkinnyGemmConfig(6, 128, 1, k_unroll=1, vector_width=8, static_k=2048),
+        8: SkinnyGemmConfig(8, 128, 2, k_unroll=2, vector_width=8, static_k=2048),
+        9: SkinnyGemmConfig(9, 256, 2, k_unroll=2, vector_width=4, static_k=2048),
+        12: SkinnyGemmConfig(12, 256, 2, k_unroll=2, vector_width=4, static_k=2048),
+        16: SkinnyGemmConfig(16, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+    },
+    # Shared-expert scalar gate (1.23x-2.58x up to M=16).
+    (1, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=1, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, vector_width=8, static_k=2048),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=4, vector_width=8, static_k=2048),
+        6: SkinnyGemmConfig(6, 128, 1, k_unroll=2, vector_width=8, static_k=2048),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=2, vector_width=8, static_k=2048),
+        9: SkinnyGemmConfig(9, 128, 1, k_unroll=1, vector_width=8, static_k=2048),
+        12: SkinnyGemmConfig(12, 128, 1, k_unroll=1, vector_width=8, static_k=2048),
+        16: SkinnyGemmConfig(16, 256, 1, k_unroll=1, vector_width=4, static_k=2048),
+    },
+    # Final HC down projection (1.20x-1.96x for M=1..6).
+    (256, 8192): {
+        1: SkinnyGemmConfig(1, 256, 2, k_unroll=4, vector_width=4, static_k=8192),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, vector_width=8, static_k=8192),
+        3: SkinnyGemmConfig(3, 128, 2, k_unroll=2, vector_width=8, static_k=8192),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=4, vector_width=4, static_k=8192),
+        6: SkinnyGemmConfig(6, 128, 1, k_unroll=4, vector_width=4, static_k=8192),
+    },
+    # LM head (1.04x for M=1..4; M=5..64 uses SM80 Triton TC below).
+    (248320, 2048): {
+        1: SkinnyGemmConfig(1, 256, 2, k_unroll=1, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 2, k_unroll=4, vector_width=8, static_k=2048),
+        3: SkinnyGemmConfig(3, 64, 4, k_unroll=1, vector_width=8, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 4, k_unroll=2, vector_width=4, static_k=2048),
+    },
+    # DFlash2 context feature combine FC (1.26x-1.44x for M=1..4).
+    (2048, 10240): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=4, vector_width=4, static_k=10240),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=4, vector_width=4, static_k=10240),
+        3: SkinnyGemmConfig(3, 32, 2, k_unroll=2, vector_width=4, static_k=10240),
+        4: SkinnyGemmConfig(4, 32, 2, k_unroll=2, vector_width=8, static_k=10240),
+    },
+    # DFlash2 QKV projection (1.26x-1.37x for M=1..4).
+    (2560, 2048): {
+        1: SkinnyGemmConfig(1, 32, 4, k_unroll=1, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=1, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 2, k_unroll=4, vector_width=4, static_k=2048),
+    },
+}
+
+
+# SM80 Triton Tensor-Core GEMM plans for M=5..128 where cuBLAS uses 64x64 / split-K
+# heuristics (~55-65% HBM utilization) while Triton mma.sync reaches ~80-90% HBM.
+# Tuple format: (min_m, max_m, split_k, transposed, block_m, block_n, block_k, num_warps, num_stages)
+_Sm80TcEntry = tuple[int, int, int, bool, int, int, int, int, int]
+_SM80_TC_GEMM_PLANS: dict[tuple[int, int], tuple[_Sm80TcEntry, ...]] = {
+    (12288, 2048): (
+        (5, 16, 1, False, 16, 32, 64, 2, 3),
+        (17, 32, 1, False, 32, 64, 64, 2, 3),
+        (33, 64, 1, True, 64, 64, 64, 4, 3),
+        (65, 128, 1, False, 64, 128, 64, 8, 3),
+    ),
+    (9856, 2048): (
+        (5, 16, 1, False, 16, 64, 128, 4, 3),
+        (17, 32, 1, False, 32, 64, 64, 2, 4),
+        (33, 64, 1, False, 64, 64, 64, 4, 3),
+        (65, 128, 1, True, 64, 128, 64, 4, 3),
+    ),
+    (10240, 2048): (
+        (5, 16, 1, False, 16, 32, 64, 2, 4),
+        (17, 32, 1, False, 32, 64, 64, 2, 4),
+        (33, 64, 1, True, 64, 64, 64, 4, 3),
+        (65, 128, 1, True, 64, 128, 64, 4, 3),
+    ),
+    (2048, 4096): (
+        (5, 16, 1, True, 16, 32, 128, 4, 4),
+        (17, 32, 1, False, 32, 32, 128, 4, 4),
+        (33, 48, 4, True, 64, 64, 128, 4, 3),
+    ),
+    (1024, 2048): (
+        (5, 16, 4, True, 16, 64, 128, 2, 4),
+        (17, 32, 4, True, 32, 64, 128, 4, 4),
+        (33, 48, 4, True, 64, 64, 128, 4, 4),
+        (49, 64, 4, False, 64, 64, 64, 4, 4),
+    ),
+    # Shared-expert down projection (M=1..16 hits CuteSkinnyGemm, M=17..128 hits TC).
+    (2048, 512): (
+        (17, 24, 1, False, 32, 32, 64, 2, 4),
+        (25, 32, 1, True, 32, 32, 64, 2, 4),
+        (33, 48, 1, False, 64, 32, 64, 2, 4),
+        (49, 64, 1, True, 64, 32, 64, 2, 4),
+        (65, 128, 1, False, 64, 64, 64, 4, 4),
+    ),
+    # MoE router gate (M=1..16 hits CuteSkinnyGemm, M=17..128 hits TC).
+    (256, 2048): (
+        (17, 24, 8, False, 32, 32, 128, 8, 4),
+        (25, 32, 4, True, 32, 32, 128, 2, 4),
+        (33, 48, 8, False, 64, 32, 128, 4, 4),
+        (49, 64, 8, False, 64, 32, 64, 4, 4),
+        (65, 96, 4, False, 64, 32, 128, 4, 3),
+        (97, 128, 4, True, 64, 32, 128, 4, 4),
+    ),
+    # GDN fused B/A projection (M=1..16 hits CuteSkinnyGemm, M=17..128 hits TC).
+    (64, 2048): (
+        (17, 24, 4, False, 32, 32, 128, 2, 4),
+        (25, 32, 8, False, 32, 32, 128, 4, 4),
+        (33, 48, 8, True, 64, 32, 128, 4, 4),
+        (49, 64, 8, False, 64, 32, 128, 4, 4),
+        (65, 96, 8, True, 64, 32, 128, 8, 3),
+        (97, 128, 8, False, 64, 32, 128, 4, 4),
+    ),
+    (248320, 2048): (
+        (5, 16, 1, False, 16, 128, 128, 4, 4),
+        (17, 32, 1, False, 32, 128, 128, 8, 4),
+        (33, 64, 1, False, 64, 128, 128, 4, 3),
+    ),
+    # DFlash2 projections: fc, down, qkv, o_proj, grouped_conv kernel_projection.
+    (2048, 10240): (
+        (5, 16, 4, True, 16, 64, 128, 2, 3),
+        (17, 32, 2, True, 32, 64, 128, 4, 4),
+        (33, 48, 2, True, 64, 64, 128, 4, 4),
+        (49, 64, 2, False, 64, 64, 128, 4, 4),
+    ),
+    (2048, 6144): (
+        (5, 16, 4, True, 16, 64, 128, 4, 4),
+        (17, 32, 4, True, 32, 64, 128, 4, 3),
+        (33, 48, 2, True, 64, 64, 128, 4, 4),
+    ),
+    (2560, 2048): (
+        (5, 16, 1, False, 16, 64, 128, 4, 4),
+        (17, 32, 1, True, 32, 64, 128, 4, 4),
+    ),
+    (2048, 2048): (
+        (5, 8, 4, False, 16, 32, 64, 2, 4),
+        (9, 16, 1, True, 16, 32, 128, 2, 4),
+        (17, 32, 1, True, 32, 32, 128, 4, 4),
+        (96, 128, 4, False, 64, 64, 64, 2, 3),
+    ),
+    (512, 2048): (
+        (5, 8, 4, False, 16, 32, 128, 4, 4),
+        (9, 16, 4, True, 16, 32, 128, 4, 3),
+        (17, 32, 4, False, 32, 32, 128, 2, 4),
+        (33, 64, 4, False, 64, 32, 128, 4, 4),
+        (65, 128, 4, False, 64, 64, 64, 4, 4),
+    ),
+}
+
+
+@triton.jit
+def _sm80_tc_gemm_kernel(
+    x_ptr,
+    w_ptr,
+    y_ptr,
+    M,
+    N,
+    K,
+    stride_xm,
+    stride_xk,
+    stride_wn,
+    stride_wk,
+    stride_ym,
+    stride_yn,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    TRANSPOSED: tl.constexpr,
+) -> None:
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    pid_k = tl.program_id(2)
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    num_k = tl.cdiv(K, BLOCK_K)
+    k_per_split = tl.cdiv(num_k, SPLIT_K)
+    k_begin = pid_k * k_per_split
+    k_end = tl.minimum(k_begin + k_per_split, num_k)
+
+    if TRANSPOSED:
+        acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
+        for k_idx in range(k_begin, k_end):
+            k_offs = k_idx * BLOCK_K + offs_k
+            w = tl.load(
+                w_ptr + offs_n[:, None] * stride_wn + k_offs[None, :] * stride_wk,
+                mask=mask_n[:, None] & (k_offs[None, :] < K),
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            x = tl.load(
+                x_ptr + offs_m[None, :] * stride_xm + k_offs[:, None] * stride_xk,
+                mask=mask_m[None, :] & (k_offs[:, None] < K),
+                other=0.0,
+            )
+            acc = tl.dot(w, x, acc)
+        if SPLIT_K == 1:
+            tl.store(
+                y_ptr + offs_m[None, :].to(tl.int64) * stride_ym + offs_n[:, None] * stride_yn,
+                acc.to(y_ptr.dtype.element_ty),
+                mask=mask_n[:, None] & mask_m[None, :],
+            )
+        else:
+            tl.store(
+                y_ptr
+                + pid_k.to(tl.int64) * (M * N)
+                + offs_m[None, :].to(tl.int64) * stride_ym
+                + offs_n[:, None] * stride_yn,
+                acc,
+                mask=mask_n[:, None] & mask_m[None, :],
+            )
+    else:
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k_idx in range(k_begin, k_end):
+            k_offs = k_idx * BLOCK_K + offs_k
+            x = tl.load(
+                x_ptr + offs_m[:, None] * stride_xm + k_offs[None, :] * stride_xk,
+                mask=mask_m[:, None] & (k_offs[None, :] < K),
+                other=0.0,
+            )
+            w = tl.load(
+                w_ptr + offs_n[:, None] * stride_wn + k_offs[None, :] * stride_wk,
+                mask=mask_n[:, None] & (k_offs[None, :] < K),
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            acc = tl.dot(x, tl.trans(w), acc)
+        if SPLIT_K == 1:
+            tl.store(
+                y_ptr + offs_m[:, None].to(tl.int64) * stride_ym + offs_n[None, :] * stride_yn,
+                acc.to(y_ptr.dtype.element_ty),
+                mask=mask_m[:, None] & mask_n[None, :],
+            )
+        else:
+            tl.store(
+                y_ptr
+                + pid_k.to(tl.int64) * (M * N)
+                + offs_m[:, None].to(tl.int64) * stride_ym
+                + offs_n[None, :] * stride_yn,
+                acc,
+                mask=mask_m[:, None] & mask_n[None, :],
+            )
+
+
+@triton.jit
+def _sm80_tc_splitk_reduce_kernel(
+    partials_ptr,
+    out_ptr,
+    numel,
+    SPLIT_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for k in tl.static_range(SPLIT_K):
+        acc += tl.load(partials_ptr + k * numel + offs, mask=mask, other=0.0)
+    tl.store(out_ptr + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _sm80_splitk_reduce_silu_mul_kernel(
+    part_ptr,
+    out_ptr,
+    M,
+    HALF_N: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+) -> None:
+    """Fused split-K reduce + silu(gate) * up for shared-expert gate_up_proj."""
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_N)
+    mask = offs < HALF_N
+    N = 2 * HALF_N
+    stride_k = M * N
+    base_g = row * N + offs
+    base_u = row * N + HALF_N + offs
+    acc_g = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    acc_u = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k in tl.static_range(SPLIT_K):
+        acc_g += tl.load(part_ptr + k * stride_k + base_g, mask=mask, other=0.0)
+        acc_u += tl.load(part_ptr + k * stride_k + base_u, mask=mask, other=0.0)
+    # Match unfused BF16 boundary before silu_and_mul.
+    g_f = acc_g.to(out_ptr.dtype.element_ty).to(tl.float32)
+    u_f = acc_u.to(out_ptr.dtype.element_ty).to(tl.float32)
+    val = (g_f * tl.sigmoid(g_f)) * u_f
+    tl.store(out_ptr + row * HALF_N + offs, val.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _run_sm80_tc_gemm(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    entry: _Sm80TcEntry,
+) -> torch.Tensor:
+    _, _, sk, tr, bm, bn, bk, nw, ns = entry
+    M, K = x.shape
+    N = w.shape[0]
+    if sk == 1:
+        y = torch.empty((M, N), dtype=x.dtype, device=x.device)
+        grid = (triton.cdiv(N, bn), triton.cdiv(M, bm), 1)
+        _sm80_tc_gemm_kernel[grid](
+            x,
+            w,
+            y,
+            M,
+            N,
+            K,
+            x.stride(0),
+            x.stride(1),
+            w.stride(0),
+            w.stride(1),
+            y.stride(0),
+            y.stride(1),
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=bk,
+            SPLIT_K=1,
+            TRANSPOSED=tr,
+            num_warps=nw,
+            num_stages=ns,
+        )
+        return y
+    partials = torch.empty((sk, M, N), dtype=torch.float32, device=x.device)
+    grid = (triton.cdiv(N, bn), triton.cdiv(M, bm), sk)
+    _sm80_tc_gemm_kernel[grid](
+        x,
+        w,
+        partials,
+        M,
+        N,
+        K,
+        x.stride(0),
+        x.stride(1),
+        w.stride(0),
+        w.stride(1),
+        N,
+        1,
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        BLOCK_K=bk,
+        SPLIT_K=sk,
+        TRANSPOSED=tr,
+        num_warps=nw,
+        num_stages=ns,
+    )
+    y = torch.empty((M, N), dtype=x.dtype, device=x.device)
+    numel = M * N
+    _sm80_tc_splitk_reduce_kernel[(triton.cdiv(numel, 512),)](
+        partials,
+        y,
+        numel,
+        SPLIT_K=sk,
+        BLOCK=512,
+        num_warps=4,
+    )
+    return y
 
 QWEN4_EXP_SM103_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
     # GDN fused QKVZ projection, TP=4.
@@ -436,6 +866,7 @@ QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY: dict[
     (10, 0): QWEN4_EXP_SM100_GEMM_PLANS,
     (9, 0): QWEN4_EXP_SM90_GEMM_PLANS,
     (12, 1): QWEN4_EXP_SM121_GEMM_PLANS,
+    (8, 0): QWEN4_EXP_SM80_GEMM_PLANS,
 }
 
 
@@ -483,17 +914,37 @@ class Qwen4ExpLowLatencyEmbeddingMethod(
 
 
 def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
-        current_platform.get_device_capability(), {}
-    )
-    plan = plans.get((weight.shape[0], weight.shape[1]))
-    config = None if plan is None else plan.get(x.shape[0])
+    cap = current_platform.get_device_capability()
+    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(cap, {})
+    shape = (weight.shape[0], weight.shape[1])
+    plan = plans.get(shape)
+    m = x.shape[0]
+    config = None if plan is None else plan.get(m)
     if (
         config is not None
         and _runtime_ok(x, weight, config)
         and shape_dynamic_skinny_gemm.is_available()
     ):
         return shape_dynamic_skinny_gemm(x, weight, config)
+    if (
+        cap == (8, 0)
+        and m >= 5
+        and not envs.VLLM_BATCH_INVARIANT
+        and x.dim() == 2
+        and x.stride(1) == 1
+        and _is_packed_row_major(weight)
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_cuda
+        and weight.is_cuda
+        and x.device == weight.device
+        and x.shape[1] == weight.shape[1]
+    ):
+        tc_entries = _SM80_TC_GEMM_PLANS.get(shape)
+        if tc_entries is not None:
+            for entry in tc_entries:
+                if entry[0] <= m <= entry[1]:
+                    return _run_sm80_tc_gemm(x, weight, entry)
     return torch.nn.functional.linear(x, weight)
 
 
@@ -510,16 +961,108 @@ direct_register_custom_op(
 )
 
 
+def _qwen4_exp_sm80_shared_gateup_silu(
+    x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """SM80 fused shared-expert gate_up_proj (1024x2048) + silu_and_mul for M=3..128.
+
+    Falls back to low_latency_gemm + silu_and_mul for M=1..2 (CuteSkinnyGemm)
+    or M>128 (cuBLAS prefill).
+    """
+    m = x.shape[0]
+    n = weight.shape[0]
+    half_n = n // 2
+    if (
+        3 <= m <= 128
+        and n == 1024
+        and weight.shape[1] == 2048
+        and not envs.VLLM_BATCH_INVARIANT
+        and x.dim() == 2
+        and x.stride(1) == 1
+        and _is_packed_row_major(weight)
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_cuda
+        and weight.is_cuda
+        and current_platform.get_device_capability() == (8, 0)
+    ):
+        if m <= 4:
+            sk, bm, nw = 4, 16, 2
+        elif m <= 8:
+            sk, bm, nw = 4, 16, 4
+        elif m <= 16:
+            sk, bm, nw = 4, 16, 2
+        elif m <= 32:
+            sk, bm, nw = 4, 32, 4
+        elif m <= 64:
+            sk, bm, nw = 4, 64, 4
+        else:
+            sk, bm, nw = 2, 64, 4
+        bn, bk, ns = 64, 128, 4
+        parts = torch.empty((sk, m, n), dtype=torch.float32, device=x.device)
+        grid = (triton.cdiv(n, bn), triton.cdiv(m, bm), sk)
+        _sm80_tc_gemm_kernel[grid](
+            x,
+            weight,
+            parts,
+            m,
+            n,
+            2048,
+            x.stride(0),
+            x.stride(1),
+            weight.stride(0),
+            weight.stride(1),
+            n,
+            1,
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=bk,
+            SPLIT_K=sk,
+            TRANSPOSED=True,
+            num_warps=nw,
+            num_stages=ns,
+        )
+        out = torch.empty((m, half_n), dtype=x.dtype, device=x.device)
+        _sm80_splitk_reduce_silu_mul_kernel[(m,)](
+            parts,
+            out,
+            m,
+            HALF_N=half_n,
+            SPLIT_K=sk,
+            BLOCK_N=triton.next_power_of_2(half_n),
+            num_warps=4,
+        )
+        return out
+    gu = _qwen4_exp_low_latency_gemm(x, weight)
+    out = torch.empty((m, half_n), dtype=x.dtype, device=x.device)
+    torch.ops._C.silu_and_mul(out, gu)
+    return out
+
+
+def _qwen4_exp_sm80_shared_gateup_silu_fake(
+    x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], weight.shape[0] // 2))
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_sm80_shared_gateup_silu",
+    op_func=_qwen4_exp_sm80_shared_gateup_silu,
+    fake_impl=_qwen4_exp_sm80_shared_gateup_silu_fake,
+)
+
+
 def enable_qwen4_exp_low_latency_gemm(
     module: nn.Module,
     dtype: torch.dtype,
 ) -> None:
-    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
-        current_platform.get_device_capability(), {}
-    )
-    if dtype != torch.bfloat16 or not plans:
+    cap = current_platform.get_device_capability()
+    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(cap, {})
+    tc_plans = _SM80_TC_GEMM_PLANS if cap == (8, 0) else {}
+    if dtype != torch.bfloat16 or (not plans and not tc_plans):
         return
-    if not shape_dynamic_skinny_gemm.is_available():
+    skinny_ok = shape_dynamic_skinny_gemm.is_available()
+    if not skinny_ok and not tc_plans:
         return
 
     warmup_configs: set[SkinnyGemmConfig] = set()
@@ -538,14 +1081,17 @@ def enable_qwen4_exp_low_latency_gemm(
         weight = getattr(child, "weight", None)
         if weight is None or weight.dim() != 2:
             continue
-        plan = plans.get((weight.shape[0], weight.shape[1]))
-        if plan is None:
+        shape = (weight.shape[0], weight.shape[1])
+        plan = plans.get(shape) if skinny_ok else None
+        tc_plan = tc_plans.get(shape)
+        if plan is None and tc_plan is None:
             continue
         if is_linear:
             child.quant_method = Qwen4ExpLowLatencyLinearMethod()
         else:
             child.quant_method = Qwen4ExpLowLatencyEmbeddingMethod()
-        warmup_configs.update(plan.values())
+        if plan is not None:
+            warmup_configs.update(plan.values())
 
     if warmup_configs:
         shape_dynamic_skinny_gemm.request_warmup_configs(dtype, warmup_configs)

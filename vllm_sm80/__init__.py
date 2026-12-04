@@ -40,6 +40,23 @@ upstream files that use a module here import that module directly, and
 ``plugin`` imports the EXL3 modules it registers.
 """
 
+# Triton 3.8 (in the vllm/vllm-openai:qwen4 image this plugin was ported to on
+# 2026-12-04) no longer exports the host helper ``triton.next_power_of_2``,
+# which the fork's kernel launchers call. Restore it from vLLM's math utils.
+def _triton_compat() -> None:
+    try:
+        import triton
+    except ImportError:
+        return
+    if not hasattr(triton, "next_power_of_2"):
+        from vllm.utils.math_utils import next_power_of_2
+
+        triton.next_power_of_2 = next_power_of_2
+
+
+_triton_compat()
+
+
 import logging as _logging
 
 # vLLM configures only the "vllm" logger (handler, format, level). The

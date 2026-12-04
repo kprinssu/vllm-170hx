@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by Morrowmake for CMP 170HX support; see repository history.
 import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
@@ -1905,11 +1906,14 @@ class MambaManager(SingleTypeKVCacheManager):
                 vllm_config.cache_config.prefix_cache_retention_interval is not None
                 and attn_block_size * dcp_size > block_size
             )
+            from vllm_sm80.kv_planning import inflight_state_blocks_for
+
             return (
                 2
                 + decode_hold
                 + params.num_speculative_blocks
                 + params.num_prefill_checkpoint_blocks
+                + inflight_state_blocks_for(block_size, vllm_config)
             )
         return 1 + params.num_speculative_blocks
 

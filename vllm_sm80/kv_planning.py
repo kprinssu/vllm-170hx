@@ -33,7 +33,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-# Upstream 937ab3837 (the vllm/vllm-openai:qwen4 image) redesigned KV-cache
+# Upstream 937ab3837 redesigned KV-cache
 # planning and dropped these classes; the packed-group refit and concurrency
 # rules below are not wired into that upstream (port of 2026-12-04), so the
 # names only need to exist for this module to import.

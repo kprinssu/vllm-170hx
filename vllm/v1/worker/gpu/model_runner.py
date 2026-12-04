@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by Morrowmake for CMP 170HX support; see repository history.
 """NOTE: Coding style guide for this file:
 This model runner is shared by all models: text and multimodal, generative
 and embedding, public and private. As a result, this file must only contain
@@ -80,6 +81,7 @@ from vllm.multimodal.encoder_budget import (
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.sequence import IntermediateTensors
+from vllm_sm80.worker import runner_hooks as sm80
 from vllm.tasks import SupportedTask
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.math_utils import cdiv
@@ -354,7 +356,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.fast_prefill: FastPrefillHelper | None = None
         if self.use_pp:
-            self.pp_handler = PPHandler(
+            self.pp_handler = sm80.pp_handler(self)(
                 max_num_reqs=self.max_num_reqs,
                 num_speculative_steps=self.num_speculative_steps,
                 device=self.device,
@@ -442,6 +444,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
                 if self.pp_handler is not None:
                     self.pp_handler.configure_aux_hidden_state_relay(self.model)
+                    sm80.configure_aux_fc_fold(self, load_dummy_weights)
             if isinstance(self.speculator, DraftModelSpeculator):
                 with self.draft_context(), self.jit_warmup_registry.activate():
                     self.speculator.load_model(self.model)
@@ -458,6 +461,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             load_dummy_weights,
                         )
                     self.speculator.free_unused_weights(self.model)
+            sm80.after_drafter_load(self)
         time_after_load = time.perf_counter()
 
         self.model_memory_usage = m.consumed_memory
@@ -744,7 +748,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.speculator.speculative_config.prefill_context_kv_only:
                 no_attn_metadata_layer_names = draft_attn_layer_names
         # Metadata builders select attention kernels that need JIT warmup.
-        with self.jit_warmup_registry.activate():
+        with self.jit_warmup_registry.activate(), sm80.after_kv(is_profiling):
             (
                 self.attn_groups,
                 attn_cg_support,
@@ -1098,6 +1102,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def profile_run(self, randomize_inputs: bool = False) -> None:
+        stages = sm80.ProfileStages()
         if self.vllm_config.aux_output_config.enabled:
             self.aux_output_connector = get_aux_output_connector(
                 self.model, self.vllm_config
@@ -1112,6 +1117,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.model_state.encoder_runner.profile_encoder_cache(
                     dummy_mm_inputs, mm_budget
                 )
+        stages.stage("mm_encoder_profile")
 
         hidden_states, sample_hidden_states = self._dummy_run(
             self.max_num_tokens,
@@ -1119,6 +1125,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             is_profile=True,
             randomize_inputs=randomize_inputs,
         )
+        stages.stage(f"lm_dummy_run({self.max_num_tokens})")
 
         # Only run sampler/pooler on last PP rank (non-last ranks return None).
         if self.is_last_pp_rank:
@@ -1127,6 +1134,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self._dummy_sampler_run(sample_hidden_states)
             else:
                 self._dummy_pooler_run(hidden_states)
+        stages.stage("sampler")
+        stages.finish()
 
         torch.accelerator.synchronize()
         del hidden_states, sample_hidden_states
@@ -1613,7 +1622,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Some input token ids are directly read from the last sampled tokens
         # and draft tokens. Also, get the logits indices to sample tokens from.
-        logits_indices = combine_sampled_and_draft_tokens(
+        logits_indices = sm80.draft_combiner(self, idx_mapping_np)(
             self.input_buffers.input_ids,
             idx_mapping,
             self.req_states.last_sampled_tokens,
@@ -1952,6 +1961,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
+        sm80.cg_miss(self, batch_desc, num_reqs, num_toks, uniform_tok_count, dummy_run)
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
@@ -2104,6 +2114,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
 
+        sm80.apply_late_drafts(self, dummy_run)
         input_ids = input_batch.input_ids
         inputs_embeds = None
         ec_connector_output = None
@@ -2162,7 +2173,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for k, v in self.intermediate_tensors.tensors.items():
                     # Some PP transports receive into the persistent tensors.
                     if received[k].data_ptr() != v.data_ptr():
-                        v[:num_tokens].copy_(received[k][:num_tokens])
+                        sm80.copy_hop_rows(v, received[k], num_tokens)
                 assert self.pp_handler is not None
                 self.pp_handler.receive_positions(
                     intermediate_tensors, model_inputs["positions"], num_tokens
@@ -2181,6 +2192,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
         self.step_timing.forward_start()
+        sm80.begin_target_step(input_batch, dummy_run)
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
@@ -2399,6 +2411,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+            failed_tokens=sm80.take_failed_tokens(self.model),
+            query_start_loc_np=input_batch.query_start_loc_np,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
@@ -2468,9 +2482,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.sync_drafts(
                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
                 )
-            if num_spec_tokens < self.num_speculative_steps:
-                draft_tokens[:, num_spec_tokens:] = -1
-            self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            if not sm80.store_drafts(self, input_batch, draft_tokens, num_spec_tokens):
+                if num_spec_tokens < self.num_speculative_steps:
+                    draft_tokens[:, num_spec_tokens:] = -1
+                self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch

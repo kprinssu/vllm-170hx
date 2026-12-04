@@ -374,17 +374,21 @@ def hc_up_gate_mix_triton(
 
     Rounds the gate to the input dtype before the sigmoid, as F.linear does.
     """
+    num_tokens = xn.shape[0]
     hidden = xn.shape[1] // 4
     rank = lowrank.shape[1]
-    out = xn.new_empty(xn.shape[0], hidden)
+    out = xn.new_empty(num_tokens, hidden)
     block_m, block_n, block_k = 64, 128, 32
-    grid = (triton.cdiv(xn.shape[0], block_m) * (xn.shape[1] // block_n),)
+    num_warps, num_stages = 4, 4
+    if current_platform.get_device_capability() == (8, 0) and num_tokens >= 256:
+        num_stages = 3
+    grid = (triton.cdiv(num_tokens, block_m) * (xn.shape[1] // block_n),)
     _hc_up_gate_mix_triton_kernel[grid](
         lowrank,
         w_up,
         xn,
         out,
-        xn.shape[0],
+        num_tokens,
         *lowrank.stride(),
         *w_up.stride(),
         *xn.stride(),
@@ -394,8 +398,8 @@ def hc_up_gate_mix_triton(
         block_m,
         block_n,
         block_k,
-        num_warps=4,
-        num_stages=4,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     return out
 
@@ -650,12 +654,167 @@ def hc_combine_norm(
     return out, y
 
 
+@triton.jit
+def _hc_down_splitk_triton_kernel(
+    x_ptr,
+    w_ptr,
+    part_ptr,
+    M,
+    N_COMP,
+    K,
+    stride_xm,
+    stride_xk,
+    stride_wn,
+    stride_wk,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+) -> None:
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    pid_k = tl.program_id(2)
+
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_n = offs_n < N_COMP
+    mask_m = offs_m < M
+
+    num_k = tl.cdiv(K, BLOCK_K)
+    k_per = tl.cdiv(num_k, SPLIT_K)
+    k0 = pid_k * k_per
+    k1 = tl.minimum(k0 + k_per, num_k)
+
+    acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
+    for ki in range(k0, k1):
+        ko = ki * BLOCK_K + offs_k
+        w = tl.load(
+            w_ptr + offs_n[:, None] * stride_wn + ko[None, :] * stride_wk,
+            mask=mask_n[:, None] & (ko[None, :] < K),
+            other=0.0,
+            eviction_policy="evict_first",
+        )
+        x = tl.load(
+            x_ptr + offs_m[None, :] * stride_xm + ko[:, None] * stride_xk,
+            mask=mask_m[None, :] & (ko[:, None] < K),
+            other=0.0,
+        )
+        acc = tl.dot(w, x, acc)
+
+    tl.store(
+        part_ptr
+        + pid_k.to(tl.int64) * (M * N_COMP)
+        + offs_m[None, :].to(tl.int64) * N_COMP
+        + offs_n[:, None],
+        acc,
+        mask=mask_n[:, None] & mask_m[None, :],
+    )
+
+
+@triton.jit
+def _hc_down_splitk_reduce_silu_kernel(
+    part_ptr,
+    out_low_ptr,
+    out_inj_ptr,
+    M,
+    N_COMP,
+    RANK: tl.constexpr,
+    HC: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+) -> None:
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_N)
+    mask = offs < N_COMP
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    stride_k = M * N_COMP
+    base = row * N_COMP + offs
+    for k in tl.static_range(SPLIT_K):
+        acc += tl.load(part_ptr + k * stride_k + base, mask=mask, other=0.0)
+    # Preserve unfused BF16 rounding boundary before SiLU
+    val_bf16 = acc.to(out_low_ptr.dtype.element_ty)
+    low_mask = offs < RANK
+    x_f32 = val_bf16.to(tl.float32) / HC
+    silu_val = (x_f32 * tl.sigmoid(x_f32)).to(out_low_ptr.dtype.element_ty)
+    tl.store(out_low_ptr + row * RANK + offs, silu_val, mask=low_mask)
+    inj_mask = (offs >= RANK) & (offs < RANK + HC)
+    tl.store(out_inj_ptr + row * HC + (offs - RANK), val_bf16, mask=inj_mask)
+
+
+def hc_down_silu_triton_supported(
+    w_down: torch.Tensor, rank: int, hc_count: int
+) -> bool:
+    return (
+        current_platform.get_device_capability() == (8, 0)
+        and w_down.dtype == torch.bfloat16
+        and w_down.ndim == 2
+        and w_down.shape[1] % 128 == 0
+        and w_down.shape[0] >= rank + hc_count
+        and rank % 8 == 0
+    )
+
+
+def hc_down_silu_triton(
+    xn: torch.Tensor, w_down: torch.Tensor, rank: int, hc_count: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """SM80 fused split-K Tensor-Core HC down+inject GEMM + SiLU reduce."""
+    M, K = xn.shape
+    n_comp = rank + hc_count
+    if M <= 16:
+        bm, sk = 16, 8
+    elif M <= 32:
+        bm, sk = 32, 8
+    elif M <= 64:
+        bm, sk = 64, 8
+    else:
+        bm, sk = 64, 4
+    bn, bk = 32, 128
+    parts = torch.empty((sk, M, n_comp), dtype=torch.float32, device=xn.device)
+    grid = (triton.cdiv(n_comp, bn), triton.cdiv(M, bm), sk)
+    _hc_down_splitk_triton_kernel[grid](
+        xn,
+        w_down,
+        parts,
+        M,
+        n_comp,
+        K,
+        xn.stride(0),
+        xn.stride(1),
+        w_down.stride(0),
+        w_down.stride(1),
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        BLOCK_K=bk,
+        SPLIT_K=sk,
+        num_warps=4,
+        num_stages=4,
+    )
+    low = torch.empty((M, rank), dtype=xn.dtype, device=xn.device)
+    inj = torch.empty((M, hc_count), dtype=xn.dtype, device=xn.device)
+    _hc_down_splitk_reduce_silu_kernel[(M,)](
+        parts,
+        low,
+        inj,
+        M,
+        n_comp,
+        RANK=rank,
+        HC=hc_count,
+        SPLIT_K=sk,
+        BLOCK_N=triton.next_power_of_2(n_comp),
+        num_warps=4,
+    )
+    return low, inj
+
+
 __all__ = [
     "grouped_gemma_rmsnorm",
     "hc_combine",
     "hc_combine_norm",
     "hc_down_silu_sm100",
     "hc_down_silu_sm100_supported",
+    "hc_down_silu_triton",
+    "hc_down_silu_triton_supported",
     "hc_gate_mix",
     "hc_silu",
 ]

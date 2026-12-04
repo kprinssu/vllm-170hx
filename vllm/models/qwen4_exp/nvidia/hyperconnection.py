@@ -123,7 +123,8 @@ class GatedResidual(nn.Module):
             self._use_hc_down_silu = (
                 weight.shape[1] % 8 == 0
                 and weight.dtype == torch.bfloat16
-                and current_platform.has_device_capability(90)
+                # sm80 (snailbrainx): the CuTe FMA variant, M <= 4 only.
+                and current_platform.has_device_capability(80)
             )
             self._use_hc_down_silu_sm100 = (
                 not envs.VLLM_BATCH_INVARIANT
@@ -208,7 +209,11 @@ class GatedResidual(nn.Module):
             return hc_down_silu_sm100(
                 xn, self.input_mix_weight_down_block_inject.weight
             )
-        cutedsl_max_m = self._sm100_down_min_m - 1 if use_sm100 else MAX_FUSED_M
+        if not current_platform.has_device_capability(90):
+            # sm80 (snailbrainx): CuTe FMA for M <= 4, upstream split-K Triton above.
+            cutedsl_max_m = 4
+        else:
+            cutedsl_max_m = self._sm100_down_min_m - 1 if use_sm100 else MAX_FUSED_M
         if (
             is_plain_linear
             and self._use_hc_down_silu

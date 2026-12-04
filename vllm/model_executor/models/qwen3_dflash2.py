@@ -563,6 +563,11 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             scale=float(draft_config.get("output_multiplier", 1.0)),
             soft_cap=softcap if softcap > 0 else None,
         )
+        from vllm.models.qwen4_exp.nvidia.low_latency_gemm import (
+            enable_qwen4_exp_low_latency_gemm,
+        )
+
+        enable_qwen4_exp_low_latency_gemm(self, vllm_config.model_config.dtype)
 
     def compute_candidates(
         self, hidden_states: torch.Tensor

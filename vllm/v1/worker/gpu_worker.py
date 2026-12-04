@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by Morrowmake for CMP 170HX support; see repository history.
 """A GPU worker class."""
 
 import copy
@@ -150,6 +151,7 @@ from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
 )
+from vllm_sm80.worker import worker_hooks as sm80
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager
 
@@ -942,6 +944,7 @@ class Worker(WorkerBase):
             - profile_result.non_kv_cache_memory
             - cudagraph_memory_estimate
         )
+        sm80.kv_accounting(self, profile_result)
 
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
         logger.debug(

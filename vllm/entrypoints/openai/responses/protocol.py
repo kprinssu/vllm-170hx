@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by Morrowmake for CMP 170HX support; see repository history.
 
 # Adapted from
 # https://github.com/lm-sys/FastChat/blob/168ccc29d3f7edc50823016105c024fe2282732a/fastchat/protocol/openai_api_protocol.py
@@ -706,6 +707,7 @@ class ResponsesRequest(OpenAIBaseModel):
     ignore_eos: bool = False
     min_tokens: int = 0
     thinking_token_budget: ThinkingTokenBudget = None
+    bad_words: list[str] = Field(default_factory=list)
     vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
         default=None,
         description=(
@@ -927,6 +929,7 @@ class ResponsesRequest(OpenAIBaseModel):
             structured_outputs=self.extract_structured_outputs(),
             logit_bias=self.logit_bias,
             thinking_token_budget=self.thinking_token_budget,
+            bad_words=self.bad_words,
             extra_args=extra_args,
             skip_clone=True,  # Created fresh per request, safe to skip clone
             skip_special_tokens=skip_special_tokens,

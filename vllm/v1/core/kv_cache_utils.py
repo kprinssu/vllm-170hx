@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Modified by Morrowmake for CMP 170HX support; see repository history.
 """KV-Cache Utilities."""
 
 import hashlib
@@ -24,7 +23,6 @@ from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
-from vllm_sm80.kv_planning import max_concurrency_for_kv_cache_config
 from vllm.utils.hashing import xxhash, xxhash_cbor
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -1155,7 +1153,6 @@ def get_max_concurrency_for_kv_cache_config(
 
     Host groups use a separate pool; the smaller concurrency limit applies.
     """
-    return max_concurrency_for_kv_cache_config(vllm_config, kv_cache_config)
     num_blocks_per_request = 0
     host_blocks_per_request = 0
     for group in kv_cache_config.kv_cache_groups:

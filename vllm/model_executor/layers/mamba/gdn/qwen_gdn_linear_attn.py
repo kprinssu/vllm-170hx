@@ -270,7 +270,58 @@ def supports_fused_mtp_decode() -> bool:
 def fused_mtp_decode_impl() -> Callable[..., torch.Tensor]:
     if current_platform.is_rocm():
         return fused_gdn_decode_post_conv_mtp_triton
+    if _GDN86:
+        return _gdn86_mtp_decode
     return ops.fused_gdn_decode_post_conv_mtp
+
+
+# From lulakien/qwen4-35b-a3b-2x3090 (Apache-2.0), commit 40e5cb2, patches/gdn86.
+# [gdn86] overlay (QWEN4_GDN86=1): for 1-2 decode requests the stock CUDA op runs one CTA per value head
+# (16 CTAs per rank on 82 SMs). The image's Triton port with 8-row value tiles (128 programs per request) is faster
+# there (3 tokens 12.4 -> 8.9 us, 8 tokens 25.0 -> 20.0 us per layer); 3+ requests keep the CUDA op. Same math;
+# outputs within 1 bf16 ulp of the CUDA op, written states within 1 fp32 ulp (patches/gdn86/test_gdn86.py).
+_GDN86 = __import__("os").environ.get("QWEN4_GDN86", "0") == "1"
+_GDN86_MAX_REQS = int(__import__("os").environ.get("QWEN4_GDN86_MAX_REQS", "2"))
+_GDN86_BV = int(__import__("os").environ.get("QWEN4_GDN86_BV", "8"))
+
+
+def _gdn86_mtp_decode(*, mixed_qkv, a, b, A_log, dt_bias, state_indices, cu_seqlens, num_accepted_tokens,
+                      state, output_gate, norm_weight, out, scale, norm_eps, output_gate_activation,
+                      **kwargs) -> torch.Tensor:
+    from vllm.third_party.flash_linear_attention.ops import (
+        fused_gdn_decode_post_conv_mtp as _T,
+    )
+
+    num_requests = cu_seqlens.numel() - 1
+    HV, V = out.shape[-2:]
+    K = state.shape[-1]
+    bv = _GDN86_BV
+    ok = (
+        num_requests <= _GDN86_MAX_REQS
+        and V % bv == 0
+        and out.is_contiguous()
+        and state.dim() == 4
+        and state.stride(1) == V * K and state.stride(2) == K and state.stride(3) == 1
+        and mixed_qkv.dim() == 2 and mixed_qkv.stride(1) == 1
+        and a.stride(1) == 1 and b.stride(1) == 1
+        and output_gate.stride(2) == 1 and output_gate.stride(1) == V
+        and state_indices.stride(1) == 1 and cu_seqlens.is_contiguous()
+        and num_accepted_tokens.is_contiguous()
+    )
+    if not ok:
+        return ops.fused_gdn_decode_post_conv_mtp(
+            mixed_qkv, a, b, A_log, dt_bias, state_indices, cu_seqlens, num_accepted_tokens, state,
+            output_gate, norm_weight, out, scale, norm_eps, output_gate_activation, **kwargs)
+    H = (mixed_qkv.shape[-1] - HV * V) // (2 * K)
+    sum_sq = torch.empty((out.shape[0], HV, V // bv), dtype=torch.float32, device=out.device)
+    _T._gdn_mtp_update_kernel[(V // bv, num_requests, HV)](
+        mixed_qkv, b, a, A_log, dt_bias, state, state_indices, cu_seqlens, num_accepted_tokens, out, sum_sq,
+        mixed_qkv.stride(0), b.stride(0), a.stride(0), state.stride(0), state_indices.stride(0),
+        state_indices.shape[1], scale, H=H, HV=HV, K=K, V=V, BV=bv, num_warps=4 if bv >= 32 else 2)
+    _T._gdn_mtp_gated_rmsnorm_kernel[(num_requests, HV, state_indices.shape[1])](
+        out, sum_sq, output_gate, norm_weight, cu_seqlens, output_gate.stride(0), norm_eps,
+        HV=HV, V=V, NV=V // bv, SIGMOID_GATE=output_gate_activation == "sigmoid", num_warps=2)
+    return out
 
 
 def xpu_gdn_kernel_available() -> bool:

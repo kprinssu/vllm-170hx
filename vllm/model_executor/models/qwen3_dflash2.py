@@ -572,9 +572,77 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        dv = _draft_vocab_topk(self, hidden_states)  # [draft-vocab] opt-in, see below
+        if dv is not None:
+            return dv
+        head = _draft_w8_head(self)  # [draftw8] opt-in, see below
         return self.candidate_logits_processor.get_top_k_tokens(
-            self.lm_head, hidden_states, self.model.candidate_selector.top_k
+            head if head is not None else self.lm_head,
+            hidden_states,
+            self.model.candidate_selector.top_k,
         )
 
 
 EntryClass = DFlash2Qwen3ForCausalLM
+
+
+# From lulakien/qwen4-35b-a3b-2x3090 (Apache-2.0), commit 40e5cb2, patches/draftw8 (draft head + trimmed vocab; the int8 drafter body needs w8dense and is not ported).
+# sm86 patch (opt-in, QWEN4_DRAFT_HEAD_W8=1): the drafter scores its candidates through a private
+# int8 per-channel copy of the shared bf16 lm_head (Triton W8A16 GEMV). Only the proposals change;
+# the target verifies every token with its own bf16 head, so outputs keep the target distribution.
+_DRAFT_W8 = __import__("os").environ.get("QWEN4_DRAFT_HEAD_W8", "0") == "1"
+
+
+class _W8HeadMethod:
+    def __init__(self, q: torch.Tensor, s: torch.Tensor, fallback):
+        self.q, self.s, self.fallback = q, s, fallback
+
+    def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        from vllm.models.qwen4_exp.nvidia.draftw8 import w8_gemm as _w8
+
+        if bias is None and x.dim() == 2 and x.shape[0] <= _w8.MAX_M and x.dtype == torch.bfloat16:
+            return _w8.w8_gemm(x.contiguous(), self.q, self.s)
+        return self.fallback.apply(layer, x, bias)
+
+
+def _draft_w8_head(model: torch.nn.Module):
+    if not _DRAFT_W8 or __import__("os").environ.get("QWEN4_DRAFT_VOCAB"):
+        return None  # [draft-vocab] replaces the full int8 copy (large-M fallback uses the bf16 head)
+    head = model.__dict__.get("_w8_head")
+    if head is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None  # quantize eagerly first; never inside graph capture
+        import copy
+        from vllm.models.qwen4_exp.nvidia.draftw8 import w8_gemm as _w8
+
+        lm = model.lm_head
+        q, s = _w8.quantize(lm.weight.data)
+        head = copy.copy(lm)  # shallow: shares the bf16 parameters, gets its own quant_method
+        head.quant_method = _W8HeadMethod(q, s, lm.quant_method)
+        object.__setattr__(model, "_w8_head", head)
+        __import__("logging").getLogger(__name__).warning(
+            "DFlash2 draft lm_head: int8 W8A16 copy %s (%.0f MB)", tuple(q.shape), q.numel() / 1e6
+        )
+    return head
+
+
+# [draft-vocab] sm86 patch (opt-in, QWEN4_DRAFT_VOCAB): candidates are the top-k of a trimmed vocabulary scored by a
+# replicated int8 head (/draftw8/draft_vocab.py); no vocab-parallel top-k gather. Value post-processing (scale,
+# soft cap) is the same as LogitsProcessor.get_top_k_tokens. Only proposals change; the target verifies every token.
+def _draft_vocab_topk(model: torch.nn.Module, hidden_states: torch.Tensor):
+    if not __import__("os").environ.get("QWEN4_DRAFT_VOCAB"):
+        return None
+    from vllm.models.qwen4_exp.nvidia.draftw8 import draft_vocab as _dv
+    from vllm.model_executor.layers.logits_processor import _topk
+
+    lp = model.candidate_logits_processor
+    res = _dv.topk_ids(model, hidden_states, lp.org_vocab_size, "DFlash2", model.model.candidate_selector.top_k, _topk)
+    if res is None:
+        return None
+    ids, values = res
+    values = values.float()
+    if lp.scale != 1.0:
+        values = values * lp.scale
+    if lp.soft_cap is not None:
+        values = torch.tanh(values / lp.soft_cap) * lp.soft_cap
+    return ids, values

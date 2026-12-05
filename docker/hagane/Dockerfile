@@ -14,6 +14,8 @@ RUN pip install --no-cache-dir setuptools-rust setuptools-scm \
     pip install --no-cache-dir --no-deps --no-build-isolation . \
  && pip install --no-cache-dir --no-deps /opt/vllm-sm80 \
  && python3 -c "import vllm, vllm_sm80; print(vllm.__version__)"
+# Trimmed draft vocabulary for QWEN4_DRAFT_VOCAB (lulakien draftw8 overlay data).
+COPY draftw8 /draftw8
 # LMCache: round a sub-chunk sliding window up to whole engine blocks (DFlash2 drafter window 2048 vs block 1152).
 COPY patch_sw_round_up.py /tmp/patch_sw_round_up.py
 RUN python3 /tmp/patch_sw_round_up.py /usr/local/lib/python3.14/dist-packages/lmcache && rm /tmp/patch_sw_round_up.py

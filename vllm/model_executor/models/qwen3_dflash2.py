@@ -568,6 +568,7 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         )
 
         enable_qwen4_exp_low_latency_gemm(self, vllm_config.model_config.dtype)
+        _draft_w8_body(self)  # [draftw8-body] opt-in, see below
 
     def compute_candidates(
         self, hidden_states: torch.Tensor
@@ -586,7 +587,7 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
 EntryClass = DFlash2Qwen3ForCausalLM
 
 
-# From lulakien/qwen4-35b-a3b-2x3090 (Apache-2.0), commit 40e5cb2, patches/draftw8 (draft head + trimmed vocab; the int8 drafter body needs w8dense and is not ported).
+# From lulakien/qwen4-35b-a3b-2x3090 (Apache-2.0), commit 40e5cb2, patches/draftw8 (draft head + trimmed vocab; the int8 drafter body is a local port, see [draftw8-body]).
 # sm86 patch (opt-in, QWEN4_DRAFT_HEAD_W8=1): the drafter scores its candidates through a private
 # int8 per-channel copy of the shared bf16 lm_head (Triton W8A16 GEMV). Only the proposals change;
 # the target verifies every token with its own bf16 head, so outputs keep the target distribution.
@@ -646,3 +647,95 @@ def _draft_vocab_topk(model: torch.nn.Module, hidden_states: torch.Tensor):
     if lp.soft_cap is not None:
         values = torch.tanh(values / lp.soft_cap) * lp.soft_cap
     return ids, values
+
+
+# [draftw8-body] (opt-in, QWEN4_DRAFT_BODY_W8=1), after lulakien/qwen4-35b-a3b-2x3090 40e5cb2 patches/draftw8
+# _draft_w8_body. Theirs runs on their w8dense/skinny86 overlays, which this fork does not carry, so this is a
+# self-contained port on draftw8/w8_gemm: the drafter's own dense projections (decoder layers, fc, selector)
+# keep their bf16 weight and get an int8 per-output-channel copy. Rows <= w8_gemm.MAX_M (decode / verify
+# batches) run the Triton W8A16 GEMM over half the bytes; larger batches (prefill context) keep the bf16 path
+# (the sm80 skinny / cuBLAS GEMM). qkv_proj is left alone: the fused context-K/V GEMM reads its raw weight.
+# Only the proposals change: the target verifies every token, so outputs keep the target distribution.
+def _qwen4_draft_w8_linear(
+    x: torch.Tensor, weight: torch.Tensor, q: torch.Tensor, s: torch.Tensor
+) -> torch.Tensor:
+    from vllm.models.qwen4_exp.nvidia.draftw8 import w8_gemm as _w8
+
+    x2 = x.reshape(-1, x.shape[-1])
+    m = x2.shape[0]
+    if 1 <= m <= _w8.MAX_M and x2.dtype == torch.bfloat16:
+        out = _w8.w8_gemm(x2.contiguous(), q, s)
+    else:
+        out = torch.ops.vllm.qwen4_exp_low_latency_gemm(x2, weight)
+    return out.reshape(*x.shape[:-1], weight.shape[0])
+
+
+def _qwen4_draft_w8_linear_fake(
+    x: torch.Tensor, weight: torch.Tensor, q: torch.Tensor, s: torch.Tensor
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], weight.shape[0]))
+
+
+direct_register_custom_op(
+    op_name="qwen4_draft_w8_linear",
+    op_func=_qwen4_draft_w8_linear,
+    fake_impl=_qwen4_draft_w8_linear_fake,
+)
+
+
+def _w8_body_process(self, layer: nn.Module) -> None:
+    from vllm.models.qwen4_exp.nvidia.draftw8 import w8_gemm as _w8
+
+    self.inner.process_weights_after_loading(layer)
+    q, s = _w8.quantize(layer.weight.data)
+    layer.w8_q = nn.Parameter(q, requires_grad=False)
+    layer.w8_s = nn.Parameter(s, requires_grad=False)
+
+
+def _w8_body_apply(self, layer: nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+    if getattr(layer, "w8_q", None) is None:
+        return self.inner.apply(layer, x, bias)
+    out = torch.ops.vllm.qwen4_draft_w8_linear(x, layer.weight, layer.w8_q, layer.w8_s)
+    return out if bias is None else out + bias
+
+
+def _w8_body_method_cls():
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    class _W8BodyMethod(UnquantizedLinearMethod):
+        """Wraps the layer's bf16 method (kept for large batches) and adds the int8 copy after loading.
+        A QuantizeMethodBase subclass, so the loader calls process_weights_after_loading on it."""
+
+        def __init__(self, inner):
+            self.inner = inner
+
+        process_weights_after_loading = _w8_body_process
+        apply = _w8_body_apply
+
+    return _W8BodyMethod
+
+
+def _draft_w8_body(model: torch.nn.Module) -> None:
+    if __import__("os").environ.get("QWEN4_DRAFT_BODY_W8", "0") != "1":
+        return
+    import logging
+
+    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+
+    cls = _w8_body_method_cls()
+    names = []
+    for name, child in model.named_modules():
+        w = getattr(child, "weight", None)
+        if (
+            isinstance(child, LinearBase)
+            and not name.endswith("qkv_proj")
+            and isinstance(child.quant_method, UnquantizedLinearMethod)
+            and w is not None
+            and w.dim() == 2
+            and w.dtype == torch.bfloat16
+        ):
+            child.quant_method = cls(child.quant_method)
+            names.append(f"{name}{tuple(w.shape)}")
+    logging.getLogger(__name__).warning(
+        "DFlash2 draft body W8: int8 W8A16 copy on %d linear modules: %s", len(names), ", ".join(names)
+    )

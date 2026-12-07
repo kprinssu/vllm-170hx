@@ -126,6 +126,13 @@ def create_pp_transport(
     if pp_group.world_size == 1:
         return None
     mode = envs.VLLM_PP_TRANSPORT
+    if mode == "host_staged":
+        from vllm.distributed.pp_transport import host_staged
+
+        # Explicit opt-in, so a setup failure fails startup.
+        return host_staged.create(
+            vllm_config, pp_group, None if persistent is None else persistent.tensors
+        )
     assert mode in ("auto", "copy_engine")
     from vllm.distributed.pp_transport.copy_engine import (
         CopyEngineTransport,

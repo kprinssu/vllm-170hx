@@ -1556,7 +1556,9 @@ class Worker(WorkerBase):
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         if forward_pass and self._pp_transport and not get_pp_group().is_first_rank:
-            intermediate_tensors = self._pp_transport.recv(get_pp_group())
+            intermediate_tensors = self._pp_transport.recv(
+                get_pp_group(), **self._pp_transport_rows(scheduler_output)
+            )
         elif forward_pass and not get_pp_group().is_first_rank:
             tensor_dict, comm_handles, comm_postprocess = (
                 sm80.hop_recv(self, scheduler_output)
@@ -1594,7 +1596,11 @@ class Worker(WorkerBase):
         )
 
         if self._pp_transport is not None:
-            self._pp_transport.send(output.tensors, get_pp_group())
+            self._pp_transport.send(
+                output.tensors,
+                get_pp_group(),
+                **self._pp_transport_rows(scheduler_output),
+            )
         else:
             # Non-blocking send of the intermediate tensors. The metadata handle
             # is reaped lazily by the GroupCoordinator; the device handles are
@@ -1609,6 +1615,19 @@ class Worker(WorkerBase):
         if self.model_runner.is_pooling_model:
             return self.model_runner.pool()
         return None
+
+    def _pp_transport_rows(self, scheduler_output: "SchedulerOutput") -> dict:
+        """For the host-staged transport, the step's row count when every stage
+        knows it without metadata (the sm80 hop's rule, under
+        VLLM_PP_HOP_NO_METADATA); otherwise nothing."""
+        from vllm.distributed.pp_transport.host_staged import HostStagedTransport
+
+        if not isinstance(self._pp_transport, HostStagedTransport):
+            return {}
+        # Registered into vllm.envs by the sm80 plugin.
+        if not getattr(envs, "VLLM_PP_HOP_NO_METADATA", False):
+            return {}
+        return {"rows_hint": sm80._hop_rows(self.model_runner, scheduler_output)}
 
     def next_kv_transfer_poll_time(self) -> float | None:
         return self.model_runner.kv_connector.next_poll_time()

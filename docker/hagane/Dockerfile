@@ -19,3 +19,6 @@ COPY draftw8 /draftw8
 # LMCache: round a sub-chunk sliding window up to whole engine blocks (DFlash2 drafter window 2048 vs block 1152).
 COPY patch_sw_round_up.py /tmp/patch_sw_round_up.py
 RUN python3 /tmp/patch_sw_round_up.py /usr/local/lib/python3.14/dist-packages/lmcache && rm /tmp/patch_sw_round_up.py
+# LMCache: per-kv-rank object groups in lookups (PP stages with different groups, e.g. the DFlash2 drafter on the last stage).
+COPY patch_pp_rank_windows.py /tmp/patch_pp_rank_windows.py
+RUN python3 /tmp/patch_pp_rank_windows.py /usr/local/lib/python3.14/dist-packages/lmcache && rm /tmp/patch_pp_rank_windows.py

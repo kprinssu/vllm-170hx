@@ -261,9 +261,15 @@ def create_pp_transport(
         from vllm.distributed.pp_transport import host_staged
 
         # Explicit opt-in, so a setup failure fails startup.
-        return host_staged.create(
-            vllm_config, pp_group, None if persistent is None else persistent.tensors
+        transport = host_staged.create(
+            vllm_config,
+            pp_group,
+            None if persistent is None else persistent.tensors,
+            getattr(pp_handler, "broadcast_specs", {}),
         )
+        if pp_handler is not None:
+            pp_handler.broadcasts.update(transport.broadcasts)
+        return transport
     if mode == "nccl":
         return NcclTransport(pp_group, specs)
     from vllm.distributed.pp_transport.copy_engine import (

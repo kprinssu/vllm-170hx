@@ -257,6 +257,13 @@ def create_pp_transport(
         persistent, getattr(pp_handler, "sequence_parallel", frozenset())
     )
     mode = envs.VLLM_PP_TRANSPORT
+    if mode == "host_staged":
+        from vllm.distributed.pp_transport import host_staged
+
+        # Explicit opt-in, so a setup failure fails startup.
+        return host_staged.create(
+            vllm_config, pp_group, None if persistent is None else persistent.tensors
+        )
     if mode == "nccl":
         return NcclTransport(pp_group, specs)
     from vllm.distributed.pp_transport.copy_engine import (

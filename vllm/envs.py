@@ -139,6 +139,8 @@ if TYPE_CHECKING:
     VLLM_SKIP_P2P_CHECK: bool = True
     VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine", "host_staged"] = "auto"
     VLLM_PP_HOST_STAGED_SLOTS: int = 2
+    VLLM_PP_HOST_STAGED_BROADCAST: bool = False
+    VLLM_PP_NO_IDLE_SLEEP: bool = False
     VLLM_DISABLED_KERNELS: list[str] = []
     VLLM_USE_HW_AGNOSTIC: bool = False
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
@@ -1298,6 +1300,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # stage boundary, i.e. how many steps a sender may run ahead.
     "VLLM_PP_HOST_STAGED_SLOTS": lambda: int(
         os.getenv("VLLM_PP_HOST_STAGED_SLOTS", "2")
+    ),
+    # Off by default: with CUDA_DISABLE_PERF_BOOST=1 the receiving GPUs wait
+    # without running a kernel, the driver drops them to P8 and single-user
+    # decode falls ~5x (measured 2026-12-07). Only with perf boost on.
+    # With VLLM_PP_TRANSPORT=host_staged: carry the last stage's per-step
+    # broadcasts (sampled tokens, drafts) through host memory too, not NCCL.
+    "VLLM_PP_HOST_STAGED_BROADCAST": lambda: bool(
+        int(os.getenv("VLLM_PP_HOST_STAGED_BROADCAST", "0"))
+    ),
+    # PP: no 1 ms sleep after a step that ran no model while steps are in
+    # flight (empty steps that only keep the PP decode cadence).
+    "VLLM_PP_NO_IDLE_SLEEP": lambda: bool(
+        int(os.getenv("VLLM_PP_NO_IDLE_SLEEP", "0"))
     ),
     # List of quantization kernels that should be disabled, used for testing
     # and performance comparisons. Currently only affects MPLinearKernel
@@ -2581,6 +2596,8 @@ def compile_factors() -> dict[str, object]:
         "MAX_JOBS",
         "VLLM_PP_TRANSPORT",
         "VLLM_PP_HOST_STAGED_SLOTS",
+        "VLLM_PP_HOST_STAGED_BROADCAST",
+        "VLLM_PP_NO_IDLE_SLEEP",
         "VLLM_TRITON_JIT_WARMUP_NUM_THREADS",
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",

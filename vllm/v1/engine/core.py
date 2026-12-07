@@ -1960,7 +1960,10 @@ class EngineCoreProc(EngineCore):
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
         # the GIL briefly to allow background transfer threads to make progress.
         if not model_executed and self.scheduler.has_requests():
-            time.sleep(0.001)
+            # PP: an empty step while steps are in flight only keeps the decode
+            # cadence; sleeping would delay the next one by 1 ms per empty step.
+            if not (envs.VLLM_PP_NO_IDLE_SLEEP and self.batch_queue):
+                time.sleep(0.001)
 
         return model_executed
 

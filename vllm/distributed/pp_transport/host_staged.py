@@ -26,6 +26,7 @@ reach host memory before `full`; the receiver's copy is queued after its wait.
 """
 
 import ctypes
+import math
 import uuid
 from collections import deque
 from multiprocessing import shared_memory
@@ -34,7 +35,12 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 import vllm.envs as envs
-from vllm.distributed.pp_transport import PPTransport, check_intermediate_tensors
+from vllm.distributed.pp_transport import (
+    BroadcastSpec,
+    PPBroadcast,
+    PPTransport,
+    check_intermediate_tensors,
+)
 from vllm.distributed.pp_transport.copy_engine import (
     CopyEngineUnavailable,
     _ChainSetup,
@@ -121,12 +127,104 @@ def _memcpy(dst: int, src: int, nbytes: int, stream: torch.cuda.Stream) -> None:
     _check(cudart.cudaMemcpyAsync(dst, src, nbytes, kind, stream.cuda_stream))
 
 
+class HostStagedBroadcast(PPBroadcast):
+    """`PPBroadcast` through pinned shared host memory, for the last PP rank's
+    per-step broadcasts (sampled tokens, drafts) when stages are not GPU peers.
+
+    Each receiver owns a region with `full` (written by the last rank) and
+    `empty` (written by the receiver) and one data slot. Step N:
+
+    - last rank: pack the tensors into a device buffer; per receiver, wait
+      `empty >= N - 1`, copy to its host slot and write its `full = N`.
+    - receiver: wait `full >= N`, copy the slot out and write `empty = N`.
+
+    All of it is stream work (memory ops and copies): no NCCL call, so posting
+    a step's receive costs the CPU almost nothing and no receive kernel spins
+    on SMs while it waits.
+    """
+
+    def __init__(self, setup: _ChainSetup, specs: dict[str, BroadcastSpec]) -> None:
+        """Part of a `HostStagedTransport`'s collective setup."""
+        rank, last = setup.pp_group.rank_in_group, setup.pp_group.world_size - 1
+        self.is_last = rank == last
+        self.layout = _layout(
+            {k: torch.empty(n, dtype=d, device="meta") for k, (d, n) in specs.items()}
+        )
+        nbytes = _SLOT_OFFSET + _round_up(max(_nbytes(self.layout), 1), 4096)
+        self.seq = 0
+
+        def allocate() -> str | None:
+            if self.is_last:
+                return None
+            region = _HostRegion(nbytes)
+            setup.releases.append(region.release)
+            self.region = region
+            return region.name
+
+        names = setup.step(allocate)
+
+        def connect() -> None:
+            if not self.is_last:
+                return
+            self.peers = []
+            for r in range(last):
+                region = _HostRegion(nbytes, name=names[r])
+                setup.releases.append(region.release)
+                self.peers.append(region)
+
+        setup.step(connect)
+        if self.is_last:
+            self.send_buf = torch.empty(
+                max(_nbytes(self.layout), 1), dtype=torch.uint8, device="cuda"
+            )
+        else:
+            self.region.unlink()
+
+    def send(self, tensors: dict[str, torch.Tensor]) -> None:
+        stream = torch.cuda.current_stream()
+        self.seq += 1
+        numel = {k: t.numel() for k, t in tensors.items()}
+        assert all(n <= self.layout[k].max_rows for k, n in numel.items()), numel
+        for key, dst in _views(self.send_buf, self.layout, numel).items():
+            dst.copy_(tensors[key].reshape(-1))
+        src = self.send_buf.data_ptr()
+        for peer in self.peers:
+            _CudaCopyEngines.wait_flag(stream, peer.ptr + _EMPTY_OFFSET, self.seq - 1)
+            for key, n in numel.items():
+                if n:
+                    r = self.layout[key]
+                    _memcpy(
+                        peer.ptr + _SLOT_OFFSET + r.offset,
+                        src + r.offset,
+                        n * r.row_bytes,
+                        stream,
+                    )
+            _CudaCopyEngines.write_flag(stream, peer.ptr, self.seq)
+
+    def recv(self, shapes: dict[str, tuple[int, ...]]) -> dict[str, torch.Tensor]:
+        stream = torch.cuda.current_stream()
+        self.seq += 1
+        base = self.region.ptr
+        _CudaCopyEngines.wait_flag(stream, base, self.seq)
+        out = {}
+        for key, shape in shapes.items():
+            r = self.layout[key]
+            n = math.prod(shape)
+            t = torch.empty(shape, dtype=r.dtype, device="cuda")
+            if n:
+                _memcpy(t.data_ptr(), base + _SLOT_OFFSET + r.offset, n * r.row_bytes, stream)
+            out[key] = t
+        _CudaCopyEngines.write_flag(stream, base + _EMPTY_OFFSET, self.seq)
+        return out
+
+
 class HostStagedTransport(PPTransport):
     def __init__(
         self,
         vllm_config: "VllmConfig",
         pp_group: "GroupCoordinator",
         persistent: dict[str, torch.Tensor] | None,
+        broadcast_specs: dict[str, dict[str, BroadcastSpec]] | None = None,
     ) -> None:
         """Collective over the PP, TP and PCP groups. Raises
         `CopyEngineUnavailable` on every rank alike, with nothing left
@@ -193,10 +291,16 @@ class HostStagedTransport(PPTransport):
             self.seq = 0
             self.d2h_done: torch.cuda.Event | None = None
             self.pending: deque[tuple[Any, torch.cuda.Event]] = deque()
-        self.broadcasts: dict = {}
+        self.broadcasts: dict[str, PPBroadcast] = {}
+        if broadcast_specs and envs.VLLM_PP_HOST_STAGED_BROADCAST:
+            self.broadcasts = {
+                name: HostStagedBroadcast(setup, specs)
+                for name, specs in broadcast_specs.items()
+            }
         logger.info_once(
-            "PP transport: host-staged (%d slots, %s)",
+            "PP transport: host-staged (%d slots, broadcasts: %s, %s)",
             slots,
+            ", ".join(self.broadcasts) or "NCCL",
             ", ".join(
                 f"{k} {r.max_rows}x{r.row_bytes}B" for k, r in ranks[rank][1].items()
             )
@@ -294,13 +398,15 @@ class HostStagedTransport(PPTransport):
                 work.wait()
 
 
-def create(vllm_config, pp_group, persistent) -> HostStagedTransport:
+def create(
+    vllm_config, pp_group, persistent, broadcast_specs=None
+) -> HostStagedTransport:
     try:
-        return HostStagedTransport(vllm_config, pp_group, persistent)
+        return HostStagedTransport(vllm_config, pp_group, persistent, broadcast_specs)
     except CopyEngineUnavailable:
         raise
     except Exception as e:  # pragma: no cover - setup is collective above
         raise CopyEngineUnavailable(f"host-staged PP transport: {e!r}") from e
 
 
-__all__ = ["HostStagedTransport", "create"]
+__all__ = ["HostStagedBroadcast", "HostStagedTransport", "create"]

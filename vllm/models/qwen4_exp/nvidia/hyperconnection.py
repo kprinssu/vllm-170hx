@@ -59,6 +59,20 @@ from .ops.hc import (
 )
 
 
+# From lulakien/qwen4-35b-a3b-2x3090 (Apache-2.0) 40e5cb2, patches/hcfuse (opt-in, QWEN4_HCFUSE=1, Ampere): the HC
+# mix for 1 <= M <= 16 tokens (decode / spec verify) runs as one Triton launch over an int8 per-output-channel copy
+# of the down(+inject) and up weights (down GEMV -> silu -> up GEMV -> sigmoid-gated 4-stream mean). Differs from
+# lulakien's w8dense setup in one way: the bf16 weights stay, so prefill (M > 16) is unchanged and bit-exact; only
+# decode-size batches read the int8 copy (half the bytes). This is a numerics change for decode (int8 rounding of
+# the HC weights), the same as lulakien's w8dense on these modules.
+_HCFUSE = None
+if (
+    __import__("os").environ.get("QWEN4_HCFUSE", "0") == "1"
+    and current_platform.get_device_capability()[0] == 8
+):
+    from . import hcfuse as _HCFUSE  # noqa: E402
+
+
 # ---------------------------------------------------------------------------
 # Gated-residual variant
 # ---------------------------------------------------------------------------
@@ -188,6 +202,38 @@ class GatedResidual(nn.Module):
                 torch.accelerator.current_device_index(),
             )
 
+    def _hcfuse_mix(
+        self, xn: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        """(block_input, injection) from the fused int8 kernel, or None for the stock path."""
+        if _HCFUSE is None or envs.VLLM_BATCH_INVARIANT:
+            return None
+        w8 = self.__dict__.get("_hc_w8")
+        if w8 is None:
+            # Built once on the first forward (vLLM's eager memory-profiling run, before KV sizing and CUDA-graph
+            # capture), never inside a capture. Plain attributes, not parameters: the bf16 weights stay the model's.
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            from vllm.models.qwen4_exp.nvidia.draftw8 import w8_gemm as _w8
+
+            down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
+            wd, wu = down.weight, self.input_mix_weight_up.weight
+            if wd.dtype != torch.bfloat16 or wu.dtype != torch.bfloat16 or wd.dim() != 2 or wu.dim() != 2:
+                w8 = ()
+            else:
+                qd, sd = _w8.quantize(wd.data)
+                qu, su = _w8.quantize(wu.data)
+                w8 = (qd.contiguous(), sd, qu.contiguous(), su)
+            self.__dict__["_hc_w8"] = w8
+        # M = 1: the bf16 CuTeDSL path is faster on the CMP 170HX (10.6 vs 11.5 us); 2..16: fused 12-13 vs 15-16 us.
+        if not w8 or not 2 <= xn.shape[0] <= _HCFUSE.MAX_M:
+            return None
+        qd, sd, qu, su = w8
+        n_inj = self.hc_count if self.use_combine else 0
+        if not _HCFUSE.supported(xn, qd, qu, self.hc_count, self.hc_lowrank, n_inj):
+            return None
+        return _HCFUSE.hc_mix(xn, qd, sd, qu, su, self.hc_count, self.hc_lowrank, n_inj)
+
     def _down_and_inject(
         self, xn: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -285,6 +331,10 @@ class GatedResidual(nn.Module):
             self.hc_count,
         )
 
+        fused = self._hcfuse_mix(xn)
+        if fused is not None:
+            return hidden_states, *fused
+
         lowrank, injection = self._down_and_inject(xn)
         block_input = self._up_gate_mix(lowrank, xn)
 
@@ -311,6 +361,10 @@ class GatedResidual(nn.Module):
             self.config.rms_norm_eps,
             self.hc_count,
         )
+
+        fused = self._hcfuse_mix(xn)
+        if fused is not None:
+            return hidden_states, *fused
 
         lowrank, injection = self._down_and_inject(xn)
         block_input = self._up_gate_mix(lowrank, xn)

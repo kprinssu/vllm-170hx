@@ -318,7 +318,7 @@ class HostStagedTransport(PPTransport):
         scheduler output (as the sm80 packed hop does). Then no metadata crosses
         the CPU group after the first step, so this stage prepares its inputs
         while the previous stage still runs, instead of after it sends."""
-        from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
+        from vllm.distributed.pp_transport import AsyncIntermediateTensors
 
         self.recv_seq += 1
         seq = self.recv_seq

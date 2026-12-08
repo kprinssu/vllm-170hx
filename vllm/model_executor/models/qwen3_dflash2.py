@@ -584,9 +584,6 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         )
 
 
-EntryClass = DFlash2Qwen3ForCausalLM
-
-
 # From lulakien/qwen4-35b-a3b-2x3090 (Apache-2.0), commit 40e5cb2, patches/draftw8 (draft head + trimmed vocab; the int8 drafter body is a local port, see [draftw8-body]).
 # sm86 patch (opt-in, QWEN4_DRAFT_HEAD_W8=1): the drafter scores its candidates through a private
 # int8 per-channel copy of the shared bf16 lm_head (Triton W8A16 GEMV). Only the proposals change;

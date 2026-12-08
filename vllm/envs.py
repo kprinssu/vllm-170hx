@@ -141,6 +141,7 @@ if TYPE_CHECKING:
     VLLM_PP_HOST_STAGED_SLOTS: int = 2
     VLLM_PP_HOST_STAGED_BROADCAST: bool = False
     VLLM_PP_NO_IDLE_SLEEP: bool = False
+    VLLM_PP_DEFER_SAMPLED_BCAST: bool = False
     VLLM_DISABLED_KERNELS: list[str] = []
     VLLM_USE_HW_AGNOSTIC: bool = False
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
@@ -1313,6 +1314,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # flight (empty steps that only keep the PP decode cadence).
     "VLLM_PP_NO_IDLE_SLEEP": lambda: bool(
         int(os.getenv("VLLM_PP_NO_IDLE_SLEEP", "0"))
+    ),
+    # Last PP rank with a drafter: issue the sampled-token broadcast after the
+    # drafter is launched instead of before it. The broadcast stream still waits
+    # only on the end of sampling (an event), so the GPU overlap is unchanged; only
+    # the CPU cost of the broadcast leaves the sample -> drafter critical path.
+    "VLLM_PP_DEFER_SAMPLED_BCAST": lambda: bool(
+        int(os.getenv("VLLM_PP_DEFER_SAMPLED_BCAST", "0"))
     ),
     # List of quantization kernels that should be disabled, used for testing
     # and performance comparisons. Currently only affects MPLinearKernel
@@ -2598,6 +2606,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_PP_HOST_STAGED_SLOTS",
         "VLLM_PP_HOST_STAGED_BROADCAST",
         "VLLM_PP_NO_IDLE_SLEEP",
+        "VLLM_PP_DEFER_SAMPLED_BCAST",
         "VLLM_TRITON_JIT_WARMUP_NUM_THREADS",
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",

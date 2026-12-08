@@ -324,7 +324,10 @@ class PPHandler:
         num_sampled: torch.Tensor,
         num_rejected: torch.Tensor,
         input_batch: InputBatch,
+        ready_event: torch.cuda.Event | None = None,
     ) -> None:
+        """ready_event: when given (VLLM_PP_DEFER_SAMPLED_BCAST), the broadcast waits
+        for it (recorded right after sampling) instead of for all main-stream work."""
         assert self.is_last_rank
         if compute_need_sampled_mask(input_batch) is None:
             # No request needs sampled outputs for a subsequent decode step.
@@ -338,7 +341,10 @@ class PPHandler:
             self.main_stream.synchronize()
 
         with torch.cuda.stream(self.broadcast_stream):
-            self.broadcast_stream.wait_stream(self.main_stream)
+            if ready_event is not None:
+                self.broadcast_stream.wait_event(ready_event)
+            else:
+                self.broadcast_stream.wait_stream(self.main_stream)
             # receive() allocates the same width on the other ranks.
             assert sampled_token_ids.shape[-1] == self._sample_len(input_batch)
             combined = torch.stack((num_sampled, num_rejected), dim=0)

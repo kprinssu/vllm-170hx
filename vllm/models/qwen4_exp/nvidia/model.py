@@ -101,6 +101,7 @@ from .hyperconnection import (
     GatedSharedMoEOutput,
     HyperConnectionConfig,
 )
+from .lmhead_w8 import maybe_install as maybe_install_lmhead_w8
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
@@ -1148,6 +1149,8 @@ class Qwen4ExpForCausalLM(
         return positions.unsqueeze(0).expand(3, -1), 0
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # [lmhead-w8] here, not in __init__: the sm80 plugin rebuilds lm_head after construction
+        maybe_install_lmhead_w8(getattr(self, "lm_head", None))
         mapper = self.hf_to_vllm_mapper | WeightsMapper(
             orig_to_new_substr={"mtp.": None}
         )
@@ -1355,6 +1358,8 @@ class Qwen4ExpForConditionalGeneration(
         return hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # [lmhead-w8] see Qwen4ExpForCausalLM.load_weights
+        maybe_install_lmhead_w8(getattr(getattr(self, "language_model", None), "lm_head", None))
         mapper = self.hf_to_vllm_mapper | WeightsMapper(
             orig_to_new_substr={"mtp.": None},
             orig_to_new_prefix={"visual.": None} if self.language_model_only else {},

@@ -2357,14 +2357,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states, input_batch, grammar_output
         )
 
+        # VLLM_PP_DEFER_SAMPLED_BCAST: with a drafter, issue the sampled-token
+        # broadcast after the drafter launch (it waits on this event, not on the
+        # drafter), so its CPU cost is off the sample -> drafter critical path.
+        deferred_bcast_event = None
         if self.pp_handler is not None:
-            # Broadcast to non-last PP ranks (handles spec decode multi-token).
-            self.pp_handler.broadcast(
-                sampler_output.sampled_token_ids,
-                num_sampled,
-                num_rejected,
-                input_batch,
-            )
+            if envs.VLLM_PP_DEFER_SAMPLED_BCAST and self.speculator is not None:
+                deferred_bcast_event = torch.cuda.Event()
+                deferred_bcast_event.record(self.main_stream)
+            else:
+                # Broadcast to non-last PP ranks (handles spec decode multi-token).
+                self.pp_handler.broadcast(
+                    sampler_output.sampled_token_ids,
+                    num_sampled,
+                    num_rejected,
+                    input_batch,
+                )
 
         assert self.prompt_logprobs_worker is not None
         prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
@@ -2490,6 +2498,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch
                 )
+
+        if deferred_bcast_event is not None:
+            # Same order on the wire as before: sampled tokens, then drafts.
+            self.pp_handler.broadcast(
+                sampler_output.sampled_token_ids,
+                num_sampled,
+                num_rejected,
+                input_batch,
+                ready_event=deferred_bcast_event,
+            )
 
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does

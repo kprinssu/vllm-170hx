@@ -20,17 +20,44 @@ logger = init_logger(__name__)
 
 
 @triton.jit
+def _e4m3_rne(x):
+    """Round a positive finite `x` in [2**-9, 448] to E4M3 (nearest, ties to even).
+
+    Returns the E4M3 byte and the value it encodes. Integer arithmetic instead of a
+    `float8e4nv` cast, which Triton lowers only on sm_89+; within this range the
+    result matches the cast bit for bit.
+    """
+    bits = x.to(tl.int32, bitcast=True)
+    exp = ((bits >> 23) & 0xFF) - 127
+    # Normal range (>= 2**-6): keep 3 mantissa bits; a carry bumps the exponent.
+    rounded = (bits + 0x7FFFF + ((bits >> 20) & 1)) & -0x100000
+    normal_code = ((((rounded >> 23) & 0xFF) - 120) << 3) | ((rounded >> 20) & 7)
+    # Subnormal range: multiples of 2**-9. Code 8 is 2**-6, the first normal.
+    q = x * 512.0
+    whole = q.to(tl.int32)
+    frac = q - whole.to(tl.float32)
+    round_up = (frac > 0.5) | ((frac == 0.5) & ((whole & 1) == 1))
+    sub_code = whole + round_up.to(tl.int32)
+    is_normal = exp >= -6
+    code = tl.where(is_normal, normal_code, sub_code)
+    value = tl.where(
+        is_normal,
+        rounded.to(tl.float32, bitcast=True),
+        sub_code.to(tl.float32) * (1.0 / 512.0),
+    )
+    return code.to(tl.uint8), value
+
+
+@triton.jit
 def _store_qat_row(dst, x, HEAD_DIM: tl.constexpr):
     groups = tl.reshape(x, (HEAD_DIM // 16, 16))
     abs_x = tl.abs(groups)
     amax = tl.max(tl.where(abs_x == abs_x, abs_x, float("inf")), axis=1)
-    scale = tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0).to(tl.float8e4nv)
-    scale_bytes = tl.where(
-        amax < float("inf"), scale.to(tl.uint8, bitcast=True), 0x7F
-    ).to(tl.uint8)
+    scale_code, scale = _e4m3_rne(tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0))
+    scale_bytes = tl.where(amax < float("inf"), scale_code, 0x7F).to(tl.uint8)
     # Scaled midpoints and alternating comparisons give round-to-nearest-even
     # without division rounding a value to the wrong side of a tie.
-    s = scale.to(tl.float32)[:, None]
+    s = scale[:, None]
     code = (
         (abs_x > 0.25 * s).to(tl.int32)
         + (abs_x >= 0.75 * s).to(tl.int32)
@@ -369,7 +396,7 @@ def qsa_nvfp4_paged_attention(
     out: torch.Tensor,
     gate: torch.Tensor,
 ) -> None:
-    """NVFP4 QSA paged attention via FlashInfer's default backend (SM89-90)."""
+    """NVFP4 QSA paged attention via FlashInfer's default backend (SM80-90)."""
     from flashinfer.sparse import qsa_sparse_paged_attention
 
     from ..qsa_hisparse import expand_qsa_block_indices

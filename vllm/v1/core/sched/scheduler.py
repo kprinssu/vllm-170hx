@@ -9,6 +9,7 @@ from dataclasses import replace
 from math import lcm
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
@@ -419,6 +420,8 @@ class Scheduler(SchedulerInterface):
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
+        # See VLLM_PP_PREFILL_BLOCK_SPLIT: split one-chunk prefills for PP overlap.
+        self.pp_prefill_block_split = self.use_pp and envs.VLLM_PP_PREFILL_BLOCK_SPLIT
         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
         self.skip_idle_steps = (
             self.use_pp and self.parallel_config.data_parallel_size == 1
@@ -679,6 +682,14 @@ class Scheduler(SchedulerInterface):
             and junction <= request.num_prompt_tokens
             else block_floored
         )
+        # PP: a chunk that would finish the prefill crosses the stages serially.
+        # Stopping it at the first block boundary lets the stages overlap on the
+        # two pieces; the tail must be worth its own step (a quarter block).
+        pp_split = 0
+        if self.pp_prefill_block_split and end >= prefill_end:
+            first_boundary = (start // block_size + 1) * block_size
+            if end - first_boundary >= block_size // 4:
+                pp_split = first_boundary
         stops = (
             # Same invariant: a chunk starting mid-block stops at the boundary
             # rather than running past it.
@@ -694,6 +705,7 @@ class Scheduler(SchedulerInterface):
             # Marconi shared-prefix junction: cache its state so sibling
             # requests sharing the prefix can reuse it.
             junction_stop if start < junction < end else 0,
+            pp_split,
         )
         # Stop at the earliest mandatory position strictly inside the chunk.
         end = min((s for s in stops if start < s < end), default=end)

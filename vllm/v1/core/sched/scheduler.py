@@ -422,6 +422,9 @@ class Scheduler(SchedulerInterface):
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         # See VLLM_PP_PREFILL_BLOCK_SPLIT: split one-chunk prefills for PP overlap.
         self.pp_prefill_block_split = self.use_pp and envs.VLLM_PP_PREFILL_BLOCK_SPLIT
+        # See VLLM_PREFILL_CHUNK_CAP / VLLM_PREFILL_LONG_PROMPT.
+        self.prefill_chunk_cap = envs.VLLM_PREFILL_CHUNK_CAP
+        self.prefill_long_prompt = envs.VLLM_PREFILL_LONG_PROMPT
         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
         self.skip_idle_steps = (
             self.use_pp and self.parallel_config.data_parallel_size == 1
@@ -812,6 +815,7 @@ class Scheduler(SchedulerInterface):
         # request there is nobody to starve, so let it use the whole budget.
         num_running, num_waiting = self.get_request_counts()
         num_eligible_reqs = num_running + num_waiting
+        solo_request = num_eligible_reqs <= 1
         long_prefill_token_threshold = (
             self.scheduler_config.long_prefill_token_threshold
             if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
@@ -867,6 +871,9 @@ class Scheduler(SchedulerInterface):
             )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
+            num_new_tokens = self._cap_prefill_chunk(
+                request, request.num_computed_tokens, num_new_tokens, solo_request
+            )
             num_new_tokens = sm80.cap(request, num_new_tokens)
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
@@ -1427,6 +1434,9 @@ class Scheduler(SchedulerInterface):
 
                     if 0 < long_prefill_token_threshold < num_new_tokens:
                         num_new_tokens = long_prefill_token_threshold
+                    num_new_tokens = self._cap_prefill_chunk(
+                        request, num_computed_tokens, num_new_tokens, solo_request
+                    )
                     num_new_tokens = sm80.admit(
                         request, num_computed_tokens, num_new_tokens
                     )
@@ -3248,6 +3258,28 @@ class Scheduler(SchedulerInterface):
             spec_token_ids.extend([-1] * (orig_num_spec_tokens - len(spec_token_ids)))
 
             sched_spec_tokens[req_id] = spec_token_ids
+
+    def _cap_prefill_chunk(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+        solo_request: bool,
+    ) -> int:
+        """Apply VLLM_PREFILL_CHUNK_CAP to a prompt chunk (decodes are untouched)."""
+        cap = self.prefill_chunk_cap
+        if (
+            cap <= 0
+            or num_new_tokens <= cap
+            or num_computed_tokens >= request.num_prompt_tokens
+        ):
+            return num_new_tokens
+        if (
+            solo_request
+            and 0 < self.prefill_long_prompt <= request.num_prompt_tokens
+        ):
+            return num_new_tokens
+        return cap
 
     def get_request_counts(self) -> tuple[int, int]:
         """Returns (num_running_reqs, num_waiting_reqs)."""

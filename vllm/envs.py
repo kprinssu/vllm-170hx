@@ -143,6 +143,7 @@ if TYPE_CHECKING:
     VLLM_PP_HOST_STAGED_BROADCAST: bool = False
     VLLM_PP_NO_IDLE_SLEEP: bool = False
     VLLM_PP_DEFER_SAMPLED_BCAST: bool = False
+    VLLM_PP_PREFILL_BLOCK_SPLIT: bool = False
     VLLM_DISABLED_KERNELS: list[str] = []
     VLLM_USE_HW_AGNOSTIC: bool = False
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
@@ -1348,6 +1349,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the CPU cost of the broadcast leaves the sample -> drafter critical path.
     "VLLM_PP_DEFER_SAMPLED_BCAST": lambda: bool(
         int(os.getenv("VLLM_PP_DEFER_SAMPLED_BCAST", "0"))
+    ),
+    # Pipeline parallel, Mamba-hybrid models: a prefill whose rest fits one
+    # chunk otherwise crosses the stages one after another. Stop that chunk at
+    # its first block boundary instead, so the stages work on both pieces at
+    # once (first token sooner). Needs a tail of at least a quarter block.
+    "VLLM_PP_PREFILL_BLOCK_SPLIT": lambda: bool(
+        int(os.getenv("VLLM_PP_PREFILL_BLOCK_SPLIT", "0"))
     ),
     # List of quantization kernels that should be disabled, used for testing
     # and performance comparisons. Currently only affects MPLinearKernel
@@ -2678,6 +2686,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_PP_HOST_STAGED_BROADCAST",
         "VLLM_PP_NO_IDLE_SLEEP",
         "VLLM_PP_DEFER_SAMPLED_BCAST",
+        "VLLM_PP_PREFILL_BLOCK_SPLIT",
         "VLLM_TRITON_JIT_WARMUP_NUM_THREADS",
         # Capture warmup frequency does not change the compiled model.
         "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME",

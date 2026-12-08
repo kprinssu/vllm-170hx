@@ -1,0 +1,13 @@
+vllm/distributed/pp_transport/__init__.py
+vllm/distributed/pp_transport/host_staged.py
+vllm/envs.py
+vllm/models/qwen4_exp/nvidia/lmhead_w8.py
+vllm/models/qwen4_exp/nvidia/model.py
+vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
+vllm/models/qwen4_exp/nvidia/qsa.py
+vllm/v1/core/sched/scheduler.py
+vllm/v1/engine/core.py
+vllm/v1/worker/gpu/model_runner.py
+vllm/v1/worker/gpu/pp_utils.py
+vllm/v1/worker/gpu_worker.py
+vllm/v1/worker/startup_plan.py

@@ -48,6 +48,8 @@ from .ops.hc import (
     hc_down_silu_sm100,
     hc_down_silu_sm100_supported,
     hc_down_silu_triton,
+    hc_down_silu_tc_sm80,
+    hc_down_silu_tc_sm80_supported,
     hc_gate_mix,
     hc_silu,
     hc_up_gate_mix_small_m_supported,
@@ -153,6 +155,12 @@ class GatedResidual(nn.Module):
             # never slower than Linear + hc_silu up to these M, and cuBLAS wins
             # at most M above them on the datacenter GPUs.
             self._hc_down_triton_max_m = 32 if weight.shape[1] > 8192 else 64
+            self._use_hc_down_silu_tc_sm80 = (
+                not envs.VLLM_BATCH_INVARIANT
+                and hc_down_silu_tc_sm80_supported(
+                    weight, self.hc_lowrank, self.hc_count
+                )
+            )
         else:
             self._use_hc_down_silu_sm100 = False
             self.input_mix_weight_down = ReplicatedLinear(
@@ -254,6 +262,19 @@ class GatedResidual(nn.Module):
         if use_sm100 and num_tokens >= self._sm100_down_min_m:
             return hc_down_silu_sm100(
                 xn, self.input_mix_weight_down_block_inject.weight
+            )
+        if (
+            is_plain_linear
+            and self._use_hc_down_silu_tc_sm80
+            and not envs.VLLM_BATCH_INVARIANT
+            and 5 <= num_tokens <= 128
+        ):
+            # sm80 (snailbrainx): fused split-K tensor-core down+inject + SiLU.
+            return hc_down_silu_tc_sm80(
+                xn,
+                self.input_mix_weight_down_block_inject.weight,
+                self.hc_lowrank,
+                self.hc_count,
             )
         if not current_platform.has_device_capability(90):
             # sm80 (snailbrainx): CuTe FMA for M <= 4, upstream split-K Triton above.

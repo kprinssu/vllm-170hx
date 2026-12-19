@@ -862,7 +862,7 @@ def _hc_down_splitk_reduce_silu_kernel(
     tl.store(out_inj_ptr + row * HC + (offs - RANK), val_bf16, mask=inj_mask)
 
 
-def hc_down_silu_triton_supported(
+def hc_down_silu_tc_sm80_supported(
     w_down: torch.Tensor, rank: int, hc_count: int
 ) -> bool:
     return (
@@ -875,7 +875,7 @@ def hc_down_silu_triton_supported(
     )
 
 
-def hc_down_silu_triton(
+def hc_down_silu_tc_sm80(
     xn: torch.Tensor, w_down: torch.Tensor, rank: int, hc_count: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """SM80 fused split-K Tensor-Core HC down+inject GEMM + SiLU reduce."""
@@ -934,7 +934,8 @@ __all__ = [
     "hc_down_silu_sm100",
     "hc_down_silu_sm100_supported",
     "hc_down_silu_triton",
-    "hc_down_silu_triton_supported",
+    "hc_down_silu_tc_sm80",
+    "hc_down_silu_tc_sm80_supported",
     "hc_gate_mix",
     "hc_silu",
 ]

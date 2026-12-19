@@ -527,10 +527,9 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
 
 class Qwen4ExpModel(EagleModelMixin, nn.Module):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
-    supports_aux_hidden_states_over_pp = False
     _aux_hidden_state_source: str = "hc_mean"
 
-    # Aux hidden states over pipeline parallelism. Unlike the llama-style
+    # Aux hidden states over pipeline parallelism (hc_mix taps only). Unlike the llama-style
     # mixin default (a tap is the output of layer L, taken by the stage that
     # ran L), the Qwen4Exp tap for layer L is that layer's block input, taken
     # inside L. So the stage holding L takes it, including L == start_layer:
@@ -652,6 +651,18 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
 
         spec_config = vllm_config.speculative_config
         self._aux_hidden_state_source = resolve_aux_hidden_state_source(spec_config)
+        if (
+            self._aux_hidden_state_source != "hc_mix"
+            and vllm_config.parallel_config.pipeline_parallel_size > 1
+            and getattr(spec_config, "method", None)
+            in ("dflash", "dspark", "extract_hidden_states")
+        ):
+            # The PP slot layout (aux_hidden_state_slot_keys) assumes the tap for
+            # layer L is taken inside L, as hc_mix does; hc_mean taps between layers.
+            raise NotImplementedError(
+                "Qwen4Exp aux hidden states over pipeline parallelism need "
+                "aux_hidden_state=hc_mix."
+            )
         # MTP HC multi-stream outputs: when speculative method=="mtp" and the
         # model uses HC with hc_count>1, retain the pre-final-mixer multi-stream
         # hidden state [T, hc_count*H] so the MTP drafter can feed a real

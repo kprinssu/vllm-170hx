@@ -144,24 +144,26 @@ class _DiscardedOutput:
         self.output = output
 
 
-def dispatch_worker_output(worker, output, output_rank):
+def dispatch_worker_output(worker, output, output_rank, call_id=0):
     """Retain checked non-reply outputs without adding replies to the RPC.
 
     Async workers consume these on their existing output thread, never on
     the RPC thread. Other outputs keep the executor's original dispatch.
+    ``call_id`` tags the reply with its RPC (upstream a7b9358da0), so a stale
+    reply is discarded by the executor.
     """
     if output_rank is None or worker.rank == output_rank:
-        worker.handle_output(output)
+        worker.handle_output(output, call_id)
     elif getattr(output, "_sm80_step_errors", None) is not None:
         if not getattr(worker, "_step_error_dispatch", False):
             enqueue = worker.enqueue_output
-            def checked_enqueue(value):
+            def checked_enqueue(value, call_id=0):
                 if isinstance(value, _DiscardedOutput):
                     # Raises a normal Python error on this rank, but never
                     # enqueues an unexpected response for a later RPC.
                     value.output.get_output()
                 else:
-                    enqueue(value)
+                    enqueue(value, call_id)
             worker.enqueue_output = checked_enqueue
             worker._step_error_dispatch = True
-        worker.handle_output(_DiscardedOutput(output))
+        worker.handle_output(_DiscardedOutput(output), call_id)

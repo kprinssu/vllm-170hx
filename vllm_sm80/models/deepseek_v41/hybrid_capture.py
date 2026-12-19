@@ -294,7 +294,7 @@ def install():
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
     from vllm_sm80.models.deepseek_v41 import sm80_moe
     from vllm_sm80.models.deepseek_v41.ops import sm80_mhc, sm80_mhc_fused
-    from vllm.v1.sample.sampler import Sampler
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
     from torch.overrides import TorchFunctionMode
 
     for module, names in ((sm80_moe, ("route",)),
@@ -313,9 +313,12 @@ def install():
                        lambda: gate(self, x))
 
     GateLinear.forward = gate_forward
-    greedy = Sampler.greedy_sample
-    Sampler.greedy_sample = staticmethod(lambda logits: _record(
-        "greedy", {"logits": logits}, lambda: greedy(logits)))
+    # Model Runner V1's Sampler.greedy_sample is gone (upstream aac1b2a4f3); the
+    # V2 sampler has no separate greedy entry point to record.
+    greedy = getattr(Sampler, "greedy_sample", None)
+    if greedy is not None:
+        Sampler.greedy_sample = staticmethod(lambda logits: _record(
+            "greedy", {"logits": logits}, lambda: greedy(logits)))
 
     def collective(fn, point):
         @functools.wraps(fn)

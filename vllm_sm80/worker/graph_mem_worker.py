@@ -55,7 +55,7 @@ from vllm_sm80.spec_decode import warmup as spec_decode_warmup
 from vllm_sm80.worker import cudagraph_mem, target_argmax
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
 

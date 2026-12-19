@@ -118,12 +118,14 @@ class Sm80SchedulerMixin:
         # group with a smaller block); splitting on it lets a chunk run past a
         # Mamba boundary, and the block left behind is then hashed as that
         # boundary's state. Read by vllm_sm80.sched.hooks.mamba_block_size.
-        # Upstream 937ab3837: a KVCacheGroup holds per-layer specs
-        # (distinct_specs) and its own block_size instead of one kv_cache_spec.
+        # A KVCacheGroup holds per-layer specs and its own block_size. Upstream
+        # 337d72efe (#71176) dropped `distinct_specs`: the engine core plans
+        # with whole groups, so kv_cache_specs holds every layer here.
         mamba_state_block_sizes = {
             group.block_size
             for group in self.kv_cache_config.kv_cache_groups
-            if any(isinstance(spec, MambaSpec) for spec in group.distinct_specs)
+            if any(isinstance(spec, MambaSpec)
+                   for spec in group.kv_cache_specs.values())
         }
         assert len(mamba_state_block_sizes) <= 1, (
             "Mamba align scheduling needs a single Mamba state block size, "

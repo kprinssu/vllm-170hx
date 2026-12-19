@@ -208,9 +208,28 @@ def register_glm_layers() -> None:
                 )
 
 
+def register_kv_cache_group_compat() -> None:
+    """``KVCacheGroup.distinct_specs`` for LMCache 0.5.9's vLLM integration
+    (``lmcache.integration.vllm.kv_cache_groups.group_specs``), which reads it
+    whenever a group has ``kv_cache_specs``. Upstream 337d72efe (#71176)
+    removed the property and reads ``kv_cache_specs.values()`` in its place;
+    this restores it as exactly that. Idempotent; a no-op if upstream has it.
+    """
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    if hasattr(KVCacheGroup, "distinct_specs"):
+        return
+
+    def distinct_specs(self):
+        return tuple(dict.fromkeys(self.kv_cache_specs.values()))
+
+    KVCacheGroup.distinct_specs = property(distinct_specs)
+
+
 def register() -> None:
     """Entry point named in ``plugins/sm80/pyproject.toml``."""
     register_fork_env_vars()
+    register_kv_cache_group_compat()
     register_models()
     register_drafter_models()
     register_hf_config_defaults()

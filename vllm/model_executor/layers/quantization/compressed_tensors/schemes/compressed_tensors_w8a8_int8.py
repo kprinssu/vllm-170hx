@@ -11,6 +11,7 @@ from vllm.model_executor.kernels.linear import (
     TritonInt8ScaledMMLinearKernel,
     init_int8_linear_kernel,
 )
+from vllm.model_executor.layers.fusion.quant_activation import expose_input_quant_key
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsScheme,
 )
@@ -67,6 +68,8 @@ class CompressedTensorsW8A8Int8(CompressedTensorsScheme):
             module_name=self.__class__.__name__,
             is_fused_module=len(output_partition_sizes) > 1,
         )
+
+        expose_input_quant_key(layer, self.kernel)
 
         # WEIGHT
         weight = ModelWeightParameter(

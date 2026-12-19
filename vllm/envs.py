@@ -343,6 +343,10 @@ if TYPE_CHECKING:
     VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION: bool = False
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES: int = 0
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
+    # Fuse SiLU-and-mul with the int8 dynamic per-token quantization of the
+    # downstream linear's input (Triton), bit-identical to the unfused
+    # act_and_mul + dynamic_scaled_int8_quant path.
+    VLLM_FUSED_SILU_INT8: bool = False
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
@@ -2347,6 +2351,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DISABLE_SHARED_EXPERTS_STREAM": lambda: bool(
         int(os.getenv("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "0"))
     ),
+    # Fuse SiLU-and-mul with int8 dynamic per-token activation quantization.
+    "VLLM_FUSED_SILU_INT8": lambda: bool(int(os.getenv("VLLM_FUSED_SILU_INT8", "0"))),
     # Emergency rollback for the DeepSeek-V4 NVIDIA MegaMoE path. By default,
     # DeepGEMM computes replicated FP8 shared experts in the same persistent
     # SM100 kernel as the routed FP4 experts.

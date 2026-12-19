@@ -7,6 +7,10 @@ from collections.abc import Sequence
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    as_quantized_activation,
+)
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils import replace_parameter
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -15,6 +19,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
+    kInt8DynamicTokenSym,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     CUTLASS_BLOCK_FP8_SUPPORTED,
@@ -116,21 +121,36 @@ class CutlassInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
                 azp_adj = getattr(layer, i_zp_name) * azp_adj
             replace_parameter(layer, azp_adj_name, azp_adj)
 
+    def input_quant_key(self) -> QuantKey | None:
+        """Dynamic per-token symmetric int8 activations can be quantized
+        outside the kernel: cutlass_scaled_mm takes the (M, 1) token scales
+        produced by a fused activation + quant producer as is."""
+        c = self.config
+        if not c.is_static_input_scheme and c.input_symmetric:
+            return kInt8DynamicTokenSym
+        return None
+
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         w_q, w_s, i_s, i_zp, azp_adj = self._get_layer_params(layer)
 
-        # ops.scaled_int8_quant supports both dynamic and static quant:
-        # * dynamic, i_s is None and x_s computed from x.
-        # * static, i_s is scalar and x_s is i_s.
-        symmetric = azp_adj is None
-        x_q, x_s, x_zp = ops.scaled_int8_quant(
-            x.contiguous(), i_s, i_zp, symmetric=symmetric
-        )
+        qa = as_quantized_activation(x, self.input_quant_key())
+        if qa is not None:
+            x_q, x_s, x_zp = qa.data, qa.scale, None
+            out_dtype = qa.orig_dtype
+        else:
+            # ops.scaled_int8_quant supports both dynamic and static quant:
+            # * dynamic, i_s is None and x_s computed from x.
+            # * static, i_s is scalar and x_s is i_s.
+            symmetric = azp_adj is None
+            x_q, x_s, x_zp = ops.scaled_int8_quant(
+                x.contiguous(), i_s, i_zp, symmetric=symmetric
+            )
+            out_dtype = x.dtype
 
         if x_zp is not None:
             # Currently, static is always per-tensor and dynamic is per-token
@@ -141,13 +161,13 @@ class CutlassInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
                 w_q,
                 scale_a=x_s,
                 scale_b=w_s,
-                out_dtype=x.dtype,
+                out_dtype=out_dtype,
                 azp_adj=azp_adj,
                 azp=azp,
                 bias=bias,
             )
         return ops.cutlass_scaled_mm(
-            x_q, w_q, scale_a=x_s, scale_b=w_s, out_dtype=x.dtype, bias=bias
+            x_q, w_q, scale_a=x_s, scale_b=w_s, out_dtype=out_dtype, bias=bias
         )
 
 

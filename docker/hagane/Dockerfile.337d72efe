@@ -12,6 +12,9 @@ RUN pip uninstall -y vllm vllm-sm80 \
       "PyNvVideoCodec>=3.0.0" "meteorjson>=3.13.0,<4" "huggingface_hub>=2.6.0" \
  && pip install --no-cache-dir --no-deps "flashinfer-cubin==0.7.7" --extra-index-url https://flashinfer.ai/whl \
  && pip install --no-cache-dir --no-deps "flashinfer-jit-cache==0.7.7" --index-url https://flashinfer.ai/whl/cu130 \
+ && pip uninstall -y flashinfer-jit-cache-sm100a flashinfer-jit-cache-sm103a flashinfer-jit-cache-sm120f \
+      flashinfer-jit-cache-sm89 flashinfer-jit-cache-sm90a flashinfer-jit-cache-sm80 \
+ && pip install --no-cache-dir --no-deps "flashinfer-jit-cache-sm80==0.7.7" --index-url https://flashinfer.ai/whl/cu130 \
  && cd /opt/vllm-src \
  && VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_COMMIT=337d72efe5d8fb6862c3e3ced61d1d54c4d7d0dc \
     VLLM_MAIN_CUDA_VERSION=13.2 SETUPTOOLS_SCM_PRETEND_VERSION=0.35.0rc2.dev1444+g337d72efe.sm80 \

@@ -19,6 +19,7 @@ from types import FunctionType, MethodType
 
 import torch
 
+from vllm import envs
 from vllm.model_executor.layers.activation import (
     GELU,
     GeluAndMul,
@@ -36,12 +37,14 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.fusion.relu2_fp8_quant import (
     relu_squared_static_fp8_quant,
 )
+from vllm.model_executor.layers.fusion.silu_int8_quant import silu_and_mul_int8_quant
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
+    kInt8DynamicTokenSym,
     kNvfp4Dynamic,
 )
 from vllm.platforms import current_platform
@@ -156,6 +159,22 @@ def _silu_and_mul_nvfp4_dynamic(
         orig_dtype=x.dtype,
         orig_shape=out_shape,
         quant_key=kNvfp4Dynamic,
+    )
+
+
+def _silu_and_mul_int8_quant_supported(
+    act_fn: torch.nn.Module,
+    x: torch.Tensor,
+    linear: LinearBase,
+) -> bool:
+    """Return whether the Triton silu + int8 producer can consume this input."""
+    return (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+        and x.shape[-1] > 0
+        and x.shape[-1] % 2 == 0
+        and x.is_contiguous()
     )
 
 
@@ -297,6 +316,13 @@ if current_platform.is_cuda() and current_platform.has_device_capability(100):
     _GELU_NVFP4_KEY = (GELU, kNvfp4Dynamic)
     _FUSED_ACT_QUANT[_GELU_NVFP4_KEY] = partial(act_nvfp4_quant, act="gelu")
     _FUSED_ACT_QUANT_SUPPORT[_GELU_NVFP4_KEY] = _act_nvfp4_quant_supported
+
+# Opt-in Triton producer: silu-and-mul fused with int8 dynamic per-token
+# symmetric quantization, bit-identical to act_and_mul + scaled_int8_quant.
+if envs.VLLM_FUSED_SILU_INT8 and current_platform.is_cuda():
+    _SILU_INT8_KEY = (SiluAndMul, kInt8DynamicTokenSym)
+    _FUSED_ACT_QUANT[_SILU_INT8_KEY] = silu_and_mul_int8_quant
+    _FUSED_ACT_QUANT_SUPPORT[_SILU_INT8_KEY] = _silu_and_mul_int8_quant_supported
 
 
 def maybe_fused_act_quant(

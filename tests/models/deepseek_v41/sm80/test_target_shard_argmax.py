@@ -89,7 +89,8 @@ def make_sampler(device, params: list, vocab: int, stage: bool = True,
         num_speculative_steps=NUM_SPEC, vocab_size=vocab, device=device,
     )
     sampler = Sampler(
-        vllm_config=SimpleNamespace(reasoning_config=None), max_num_reqs=n,
+        vllm_config=SimpleNamespace(reasoning_config=None, speculative_config=None),
+        max_num_reqs=n,
         vocab_size=vocab, device=device, req_states=req_states,
         num_speculative_tokens=NUM_SPEC + 1,
     )

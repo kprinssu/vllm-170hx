@@ -140,7 +140,9 @@ def test_flag_off_keeps_triton_autotuner(flag):
     for name, d in off.items():
         assert d["cls"] == "triton.runtime.autotuner.Autotuner", name
         assert d["run_is_triton"], name
-        assert not d["early_prune"], name
+        # Upstream's own early_config_prune (chunk_delta_h, 337d72efe) is kept;
+        # the flag neither adds nor drops one.
+        assert d["early_prune"] == on[name]["early_prune"], name
         # The flag never changes the config list or the key.
         assert d["configs"] == on[name]["configs"], name
         assert d["keys"] == on[name]["keys"], name

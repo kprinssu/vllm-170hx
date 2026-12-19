@@ -78,9 +78,11 @@ def _worker(rank, rendezvous, folder, fault):
     worker = Worker()
     worker.rank, worker.model_runner = rank, runner
     replies = []
-    proc = NS(worker=worker, rank=rank, handle_output=replies.append)
+    proc = NS(worker=worker, rank=rank,
+              handle_output=lambda output, call_id=0: replies.append(output))
     # This exact handler catches ordinary exceptions and leaves the worker alive.
-    WorkerProc._execute_worker_rpc(proc, ("set_ab_arm", ("on", 1, False), {}, None))
+    # Requests carry a leading call_id since upstream a7b9358da0.
+    WorkerProc._execute_worker_rpc(proc, (0, "set_ab_arm", ("on", 1, False), {}, None))
     reply = replies[0]
     Path(folder, f"rank{rank}.json").write_text(json.dumps({
         "reply": reply if isinstance(reply, dict) else {"error": type(reply).__name__},

@@ -42,22 +42,23 @@ def _worker(output, rank=3):
 def test_non_output_rank_consumes_existing_async_output(fail):
     output = CheckedOutput(fail)
     worker, replies = _worker(output)
-    worker._execute_worker_rpc(("sample_tokens", (), {}, 0))
+    worker._execute_worker_rpc((7, "sample_tokens", (), {}, 0))
     assert not worker.async_output_queue.empty(), "the non-output rank dropped its device error check"
     assert output.reads == 0, "the RPC thread must not wait for the output copy"
-    queued = worker.async_output_queue.get_nowait()
+    call_id, queued = worker.async_output_queue.get_nowait()
+    assert call_id == 7
     if fail:
         with pytest.raises(ValueError, match="a peer flag did not arrive"):
-            worker.enqueue_output(queued)
+            worker.enqueue_output(queued, call_id)
     else:
-        worker.enqueue_output(queued)
+        worker.enqueue_output(queued, call_id)
     assert output.reads == 1
     assert replies == [], "a discarded result must not corrupt the next RPC response"
 
 
 def test_default_non_output_behavior_is_unchanged():
     worker, replies = _worker(object())
-    worker._execute_worker_rpc(("sample_tokens", (), {}, 0))
+    worker._execute_worker_rpc((7, "sample_tokens", (), {}, 0))
     assert worker.async_output_queue.empty()
     assert replies == []
 
@@ -65,8 +66,9 @@ def test_default_non_output_behavior_is_unchanged():
 def test_reply_rank_keeps_the_normal_failure_response():
     output = CheckedOutput(True)
     worker, replies = _worker(output, rank=0)
-    worker._execute_worker_rpc(("sample_tokens", (), {}, 0))
-    worker.enqueue_output(worker.async_output_queue.get_nowait())
+    worker._execute_worker_rpc((7, "sample_tokens", (), {}, 0))
+    call_id, queued = worker.async_output_queue.get_nowait()
+    worker.enqueue_output(queued, call_id)
     assert output.reads == 1
-    assert replies == [(WorkerProc.ResponseStatus.FAILURE,
+    assert replies == [(7, WorkerProc.ResponseStatus.FAILURE,
                         "copy-engine ring all-reduce: a peer flag did not arrive")]

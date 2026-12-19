@@ -365,8 +365,8 @@ seams:
   kind: function
   target: vllm.config.utils:hash_factors
   why: compile_factors output is hashed as sort_keys JSON, so the order fork vars are registered in does not change the key
-  sha256: 9727a36e8d4eaffc0d6503e64da3a422f8668fe58ef4a13225c7f508538d30da
-  signature: '(items: dict[str, object]) -> str'
+  sha256: afb890f141007e1a746d2aedccc974dd384e34d42a367d5706876d943288ce3d
+  signature: '(items: collections.abc.Mapping[str, object]) -> str'
 
 - id: platform-validate-environ
   kind: method
@@ -379,7 +379,7 @@ seams:
   kind: function
   target: vllm.plugins:load_plugins_by_group
   why: entry-point load errors are logged and swallowed and VLLM_PLUGINS filters by name, so the fork plugin can be skipped silently
-  sha256: 629f5a97f1674951faf5777570b3da05ef2a4a77b5db8118049ccf7b23ac6872
+  sha256: 988408a4449e7865ede7546eaaab69a555d0f6c317bba577614ef0e4bd29c8fe
   signature: '(group: str) -> dict[str, collections.abc.Callable[[], typing.Any]]'
 
 - id: plugins-load-general-plugins
@@ -406,7 +406,7 @@ seams:
   kind: method
   target: vllm.engine.arg_utils:EngineArgs.__post_init__
   why: loads general plugins (running the fork register()) in the front-end process
-  sha256: cb72bd4c70f2ea7b84fd1e20c043d8161b48f6da3a2ee06416a4f97b519877c0
+  sha256: 7a7f392c9b8785eee412802d8f5d6541844a86d2daf70690b41068975622d04b
   signature: (self)
 
 - id: caller-async-engine-args-add-cli-args
@@ -565,7 +565,7 @@ seams:
   kind: method
   target: vllm.distributed.device_communicators.cuda_communicator:CudaCommunicator.destroy
   why: the fork closes host-shm, then calls it
-  sha256: d58524d7994d16f47749ac883554a039bb113f6f5fd440101835250b7cf1a2d5
+  sha256: e9fe4b874142dd4ea9c0525bd4931b09420b7948553db8389079a3837fce0004
   signature: (self)
 
 - id: comm-cuda-communicator-backend-log
@@ -600,7 +600,7 @@ seams:
   kind: method
   target: vllm.distributed.device_communicators.custom_all_reduce:CustomAllreduce.create_shared_buffer
   why: FlagsAllreduce allocates its IPC buffers through it
-  sha256: f7a2d7ff6980e44297513481ec6cfd5f42e4c0772d6a8c8b5509efbe9a459f48
+  sha256: 56f2645343dd3428c6edbf59961cdb5985224c67cd13e5ace91dbe80c1cdc619
   signature: '(size_in_bytes: int, group: torch.distributed.distributed_c10d.ProcessGroup | None = None, uncached: bool | None = False) -> list[int]'
 
 - id: comm-can-p2p
@@ -1013,7 +1013,7 @@ seams:
   kind: method
   target: vllm.v1.worker.gpu.spec_decode.dflash.speculator:DFlashSpeculator._store_hidden_states
   why: concatenates the aux hidden states into _aux_staging for the FULL graph's rows and combines the rest eagerly; with the drafter fc fold the aux list is the single fp32 fc output, so the reallocated staging buffer matches that width and dtype
-  sha256: e92b662a604051cecce55e9843c527cc2f6b0604609b74918b4f2be129312e33
+  sha256: 77a71fdc921acb4460feedd9c9a10e84afb79e992fa367aa727cdfe46978b699
   signature: '(self, num_tokens: int, last_hidden_states: torch.Tensor, aux_hidden_states: list[torch.Tensor] | None, num_graph_tokens: int = 0) -> None'
 
 - id: quant-register-quantization-config
@@ -1083,7 +1083,7 @@ seams:
   kind: function
   target: vllm.model_executor.model_loader.utils:initialize_model
   why: builds the model inside set_current_vllm_config, so Exl3Config.get_quant_method can check the launch options of the current config
-  sha256: a4180e8e9bb7a6ef14933f14a9d54be13fdcffe96d033ce91d050073a5086778
+  sha256: 8755b3387f3146241b40bdae728c073aa220817e1b4d7cb03c1e1f4896521f98
   signature: '(vllm_config: vllm.config.vllm.VllmConfig, *, prefix: str = '''', model_class: type[torch.nn.modules.module.Module] | None = None, model_config: vllm.config.model.ModelConfig | None = None) -> torch.nn.modules.module.Module'
 
 - id: config-current-vllm-config-or-none
@@ -1104,7 +1104,7 @@ seams:
   kind: function
   target: vllm.model_executor.model_loader.utils:get_draft_load_config
   why: load_eagle_model takes the MTP draft load config from this; it returns the target load config for any format but ipc_cache, so the draft inherits exl3 and loads through Exl3ModelLoader
-  sha256: 0007cbb1594abcf9a5bce004418d75e110d556fe6b5b7a5eaca74e6139c100a2
+  sha256: 774bd404f56a498954aec6d94e836c7eda734a259eb3170bf1b577c2f6d8f510
   signature: '(vllm_config: vllm.config.vllm.VllmConfig) -> vllm.config.load.LoadConfig'
 
 - id: qwen4-ngram-embedding-init
@@ -1517,14 +1517,14 @@ seams:
   kind: method
   target: vllm.v1.worker.gpu.sample.sampler:Sampler.__call__
   why: with every request of the step greedy, no logprobs, no NaN count, no sampling mask and no trace replay of logprobs, the sampled token of a row is the greedy argmax of what Sampler.sample makes of the logits; vllm_sm80/worker/target_argmax.py hands it rows holding 0.0 at torch.argmax of the gathered row and -inf elsewhere, and must sample the same tokens
-  sha256: 120e3dcb0fc3f1792eefa36eb2e7beefb370ebe36da393b46766683779e3d694
+  sha256: e802f49d8ad150b195fcfc21b37c54742ff71a64f9fdb99158b7a9c6cf0d3ca9
   signature: '(self, logits: torch.Tensor, input_batch: vllm.v1.worker.gpu.input_batch.InputBatch) -> vllm.v1.worker.gpu.sample.output.SamplerOutput'
 
 - id: dsv41-target-sampler-apply-params
   kind: method
   target: vllm.v1.worker.gpu.sample.sampler:Sampler.apply_sampling_params
   why: the logits come back unchanged when no request of the batch needs logits processing (needs_logits_processing); target_argmax.py serves only such steps, so the samplers read the target logits only through their argmax
-  sha256: c049aa1b1e9ad220d8e6bf21c8d8a6a01c732e7db1a7879b94e955a4b1bd11b5
+  sha256: 4962c95db704da5adb099d0f68c27adf07bcdb4e7e2307e6d247fe6159b89d04
   signature: '(self, logits: torch.Tensor, expanded_idx_mapping: torch.Tensor, idx_mapping: torch.Tensor, idx_mapping_np: numpy.ndarray, pos: torch.Tensor, input_ids: torch.Tensor, expanded_local_pos: torch.Tensor, seq_lens_upper_bound_np: numpy.ndarray, skip_top_k_top_p: bool = False) -> torch.Tensor'
 
 - id: dsv41-target-rejection-call
@@ -1566,7 +1566,7 @@ seams:
   kind: method
   target: vllm.v1.worker.gpu.sample.states:SamplingStates.add_request
   why: a temperature-0 request needs no logits processing from these states (temperature and min-p are not applied by apply_sampling_params for it; its top-k/top-p, reset by SamplingParams, are stored as no filter, top_k = vocab_size and top_p = 1.0); target_argmax.greedy_only reads temperature.np, top_k.np, top_p.np and the sampler's needs_logits_processing this sets
-  sha256: 3b14a9e897290c536b7e41f8b33217942c5b973a12ba75df670d78a0e6e72318
+  sha256: bb630ed675a4749da49a40d2b60b83ca920ff89b5b9b4c55be6aa8fb94e42826
   signature: '(self, req_idx: int, sampling_params: vllm.sampling_params.SamplingParams) -> bool'
 
 - id: dsv41-dspark-propose-arguments
@@ -2052,9 +2052,9 @@ seams:
 
 - id: sched-scheduler-reserve-prefill-lookahead
   kind: method
-  target: vllm.v1.core.sched.scheduler:Scheduler._reserve_prefill_lookahead
+  target: vllm.v1.core.sched.scheduler:Scheduler._clip_prefill_chunk_end
   why: refuses to end a chunk within num_prefill_lookahead of the prefill end; the fair-prefill budgets are floored at num_prefill_lookahead + 1 so a chunk can always end
-  sha256: e73f7f59d2373ce25ac04d376747135794baaab3d2ada4b0f36d4007fe7f19cf
+  sha256: 8b1379484f8deccdbe1d3d9cab212947ef0ae7d39cbab09d1d3092c3001cfed3
   signature: '(self, request: vllm.v1.request.Request, num_computed_tokens: int, num_new_tokens: int) -> int'
 
 - id: sched-async-update-after-schedule
@@ -2096,7 +2096,7 @@ seams:
   kind: function
   target: vllm.tokenizers.hf:get_cached_tokenizer
   why: caches a copy of the tokenizer it is given (instance attributes kept) and rebuilds itself from that tokenizer on copy and pickle (__reduce__), so the plugin tokenizer's renders_inline_system_messages survives both
-  sha256: 73ba1f406e5e5982cbdfc0c1ceebf15d69272b99218842667890f1cd63e65ae0
+  sha256: 67964e1349d68795fe575ef09aa18d3b2707f54b8f9eee86cf91f5a0970d79a9
   signature: '(tokenizer: transformers.tokenization_python.PythonBackend | transformers.tokenization_utils_tokenizers.TokenizersBackend) -> transformers.tokenization_python.PythonBackend | transformers.tokenization_utils_tokenizers.TokenizersBackend'
 
 - id: sched-tokenizer-registry-register

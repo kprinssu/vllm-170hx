@@ -310,11 +310,15 @@ class Sm80SchedulerMixin:
             )
             per_request = total // max(num_prefills, 1)
 
-        # Floor both: `_reserve_prefill_lookahead` refuses to end a chunk within
-        # `num_prefill_lookahead` of the prefill end, so a cap at or below that
-        # would zero every chunk and stall the prefill forever. Non-binding for
-        # any sane setting (the lookahead is a handful of tokens).
-        floor = self.num_prefill_lookahead + 1
+        # Floor both: `_clip_prefill_chunk_end` refuses to end a chunk within
+        # `num_prefill_lookahead` of the prefill end, and rounds the chunk end
+        # down to `prefill_chunk_alignment` (upstream 337d72efe), so a cap at or
+        # below either would zero every chunk and stall the prefill forever.
+        # Non-binding for any sane setting.
+        floor = max(
+            self.num_prefill_lookahead + 1,
+            2 * getattr(self, "prefill_chunk_alignment", 1),
+        )
         return max(total, floor), max(per_request, floor)
 
     def _short_prefill_bypass(self, num_remaining: int) -> bool:

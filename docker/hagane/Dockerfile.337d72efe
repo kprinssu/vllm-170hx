@@ -1,0 +1,18 @@
+# vLLM for Hagane on upstream 337d72efe: kp/rebase-337d72efe (Morrowmake CMP 170HX queue + kp sm80 work)
+# + the vllm-sm80 plugin (kp/plugin-337d72efe). Base: the 937ab3837 production image (torch 2.14,
+# Python 3.14, LMCache 0.5.9 with the per-PP-rank layout patch); upstream 337d72efe keeps torch 2.14.
+ARG BASE=vllm-kp-sm80:937ab3837e-lk-df2b-lmcw-hsr-lmw8-kv4-pfs-cap
+FROM ${BASE}
+COPY vllm-src /opt/vllm-src
+COPY vllm-sm80 /opt/vllm-sm80
+RUN pip uninstall -y vllm vllm-sm80 \
+ && pip install --no-cache-dir "flashinfer-python==0.7.7" "humming-kernels[cu13]==0.1.21.post1" \
+      "PyNvVideoCodec>=3.0.0" "meteorjson>=3.13.0,<4" "huggingface_hub>=2.6.0" \
+ && pip install --no-cache-dir --no-deps "flashinfer-cubin==0.7.7" --extra-index-url https://flashinfer.ai/whl \
+ && pip install --no-cache-dir --no-deps "flashinfer-jit-cache==0.7.7" --index-url https://flashinfer.ai/whl/cu130 \
+ && cd /opt/vllm-src \
+ && VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_COMMIT=337d72efe5d8fb6862c3e3ced61d1d54c4d7d0dc \
+    VLLM_MAIN_CUDA_VERSION=13.2 SETUPTOOLS_SCM_PRETEND_VERSION=0.35.0rc2.dev1444+g337d72efe.sm80 \
+    pip install --no-cache-dir --no-deps --no-build-isolation . \
+ && pip install --no-cache-dir --no-deps /opt/vllm-sm80 \
+ && python3 -c "import vllm; print(vllm.__version__)"

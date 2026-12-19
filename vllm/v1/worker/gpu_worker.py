@@ -1677,6 +1677,9 @@ class Worker(WorkerBase):
         VLLM_PP_HOP_NO_METADATA); otherwise nothing."""
         from vllm.distributed.pp_transport.host_staged import HostStagedTransport
 
+        if getattr(self._pp_transport, "accepts_rows_hint", False):
+            # The sm80 packed hop: None forces the step's metadata.
+            return {"rows_hint": sm80._hop_rows(self.model_runner, scheduler_output)}
         if not isinstance(self._pp_transport, HostStagedTransport):
             return {}
         # Registered into vllm.envs by the sm80 plugin.

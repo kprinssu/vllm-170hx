@@ -229,6 +229,24 @@ class NcclBroadcast(PPBroadcast):
         return out
 
 
+def _nccl_transport(
+    pp_group: "GroupCoordinator",
+    specs: dict[str, IntermediateTensorSpec],
+    persistent: IntermediateTensors | None,
+) -> PPTransport:
+    """NCCL, or the sm80 plugin's packed hop over the same group
+    (VLLM_PP_PACKED_HOP) where its configuration allows it."""
+    try:
+        from vllm_sm80.worker.pp_hop_transport import maybe_create
+    except ImportError:
+        maybe_create = None
+    if maybe_create is not None and (
+        hop := maybe_create(pp_group, specs, persistent)
+    ) is not None:
+        return hop
+    return NcclTransport(pp_group, specs)
+
+
 def create_pp_transport(
     vllm_config: "VllmConfig",
     persistent: IntermediateTensors | None,
@@ -271,7 +289,7 @@ def create_pp_transport(
             pp_handler.broadcasts.update(transport.broadcasts)
         return transport
     if mode == "nccl":
-        return NcclTransport(pp_group, specs)
+        return _nccl_transport(pp_group, specs, persistent)
     from vllm.distributed.pp_transport.copy_engine import (
         CopyEngineTransport,
         CopyEngineUnavailable,
@@ -283,7 +301,7 @@ def create_pp_transport(
             "PP transport: NCCL (SDMA copy engines on ROCm are opt-in: "
             "VLLM_PP_TRANSPORT=copy_engine)"
         )
-        return NcclTransport(pp_group, specs)
+        return _nccl_transport(pp_group, specs, persistent)
 
     try:
         transport = CopyEngineTransport(
@@ -297,7 +315,7 @@ def create_pp_transport(
         if mode == "copy_engine":
             raise
         logger.info_once("PP transport: NCCL (%s)", e)
-        return NcclTransport(pp_group, specs)
+        return _nccl_transport(pp_group, specs, persistent)
     if pp_handler is not None:
         pp_handler.broadcasts.update(transport.broadcasts)
     logger.info_once(
